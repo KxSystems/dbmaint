@@ -1,959 +1,1021 @@
-dbmaint: use `$"..dbmaint";
-([getInMemoryTables; buildPersistedDB]): use `kx.datagen.capmkts
+// Tests of the dbmaint module.
+// Usage: q test.q <dbdir> [-debug]
+// Requires the kx.test, kx.datagen, kx.os and kx.log modules.
 
-dbdir: hsym `$first .z.x
+t: use`kx.test;
+dbmaint: use`..dbmaint;
+([buildPersistedDB]): use`kx.datagen.capmkts;
+os: use`kx.os;
+kxlog: use`kx.log;
 
-start: 2026.04.01;
-end: 2026.04.03;
+// The test module evaluates test code in its own namespace, so the shared state lives in .dbt.
+.dbt.m: dbmaint;
+.dbt.os: os;
+.dbt.log: kxlog;
+.dbt.build: buildPersistedDB;
+.dbt.db: hsym `$first .z.x;
+.dbt.start: 2026.04.01;
+.dbt.end: 2026.04.03;
+.dbt.dates: .dbt.start + til 1 + .dbt.end - .dbt.start;
+.dbt.tpaths: {.Q.dd[.dbt.db;] each .dbt.dates,\:x};
+.dbt.logFile: hsym `$(1_string .dbt.db),".log";
+.dbt.quiet: ([info:{[x]}; warn:{[x]}; error:{[x]}]);
 
-fail: {-2 x;'`failed}
+// @brief Recursively delete a file or directory if it exists.
+.dbt.rmrf:{[p] if[not ()~key p; if[not p~k:key p; .z.s each .Q.dd[p;] each k]; hdel p]};
 
-initGenData:{[db; mastertype]
-  rmrf db;
-  buildPersistedDB[db; ([tbls: `trade`daily; start; end; mastertype])]
-  }
+// @brief Recursively copy a file or directory.
+.dbt.copy:{[src;dst] .dbt.os.proc.start[("cp";"-R";1_string src;1_string dst);::];};
 
-isWindows:.z.o in `w32`w64;
+// @brief Change the permission bits of a file or directory.
+.dbt.chmod:{[mode;p] .dbt.os.proc.start[("chmod";mode;1_string p);::];};
 
-// @brief Check if a given file/directory exists.
-// @param path fileSymbol Path of a file/directory.
-// @return boolean 1b if path exists, 0b otherwise.
-exists:{[path] not ()~key path};
-
-// @brief Recursively list all files and sub-directories within a given directory.
-// @param dir fileSymbol Top level directory whose contents are to be listed.
-// @return fileSymbols Relative list of paths to files and sub-directories.
-rlist:{[dir]
-    $[
-        not exists dir; `$();
-        count p:.Q.dd[dir;] each key dir; raze p,'.z.s each p;
-        `$()
-    ]
+// @brief Generate a test database with partitioned trade and splayed daily tables.
+// @param mastertype symbol Type of the master table, `flat or `splayed.
+.dbt.init:{[mastertype]
+    .dbt.rmrf .dbt.db;
+    .dbt.build[.dbt.db; ([tbls: `trade`daily; start: .dbt.start; end: .dbt.end; mastertype])];
  };
 
-// @brief Foreceful and recursive removal of a file/directory.
-// @param dir fileSymbol Path to file/directory to remove.
-rmrf:{[path] if[exists path; hdel each desc path,rlist path]}
+// @brief Run a function and return its error message, or its result if it does not fail.
+.dbt.err:{[f] @[f;::;{x}]};
 
-// @brief Convert a file path to a correctly formatted string path based on the platform.
-// @param path fileSymbol File path to format.
-// @return String Converted file path.
-toPlatformPath:{[path]
-    path:string path;
-    if[isWindows; path[where"/"=path]:"\\"];
-    (":"=first path)_ path
+// @brief True if a function fails with an error that starts like msg. q truncates long error messages.
+.dbt.errPrefix:{[f;msg] e: .dbt.err f; $[10h ~ type e; e ~ count[e] sublist msg; 0b]};
+
+// @brief True if a function fails with an error that starts with pfx.
+.dbt.errStarts:{[f;pfx] e: .dbt.err f; $[10h ~ type e; pfx ~ count[pfx] sublist e; 0b]};
+
+// @brief True if no staging or trash area is left in a directory.
+.dbt.noAux:{[dir] not any key[dir] like "dbmaint.*"};
+
+// @brief Run a function with a logger that writes "level message" lines to a file. Returns the lines.
+.dbt.withLog:{[f]
+    .dbt.rmrf .dbt.logFile;
+    h: hopen .dbt.logFile;
+    l: .dbt.log.createLog[];
+    l[`remove][1;`trace`debug`info`warn];
+    l[`remove][2;`error`fatal];
+    l[`add][h;`info`warn`error];
+    l[`addfmt][`levelmsg;"$l $m\n"];
+    l[`setfmt] `levelmsg;
+    .dbt.m.setLogger l;
+    @[f;::;{x}];
+    .dbt.m.setLogger .dbt.quiet;
+    hclose h;
+    read0 .dbt.logFile
  };
 
-// @brief Create a directory.
-// @param dir fileSymbol Directory to create.
-mkdir:{[dir] system $[isWindows; "mkdir "; "mkdir -p "],toPlatformPath dir;};
-
-// @brief Get the directory of the given path.
-// @param x fileSymbol Path to get directory name of.
-// @return fileSymbol Directory name.
-dirname:first ` vs;
-
-// @brief Copy a source file to a destination file.
-// @param src fileSymbol File to copy.
-// @param dst fileSymbol Location to copy to.
-copy:{[src;dst]
-    mkdir dirname dst; // Ensure parent directory already exists
-    system $[isWindows; "copy /v /z "; "cp "]," " sv toPlatformPath each src,dst;
- };
-
-
-// @brief Recursively copy a source directory to a destination directory.
-// @param src fileSymbol File to copy.
-// @param dst fileSymbol Location to copy to.
-rcopy:{[src;dst]
-    files:rlist src;
-    copy'[files;] `$(string[dst],count[string src]_) each string files;
- };
-
-// @brief Assert x is a truthy value.
-// @param x any Q object.
-assert.true:{
-    if[not x; fail "ASSERT TRUE | Expected ",.Q.s1[x]," to be a truthy value"]
- };
-
-// @brief Assert x is a falsey value.
-// @param x any Q object.
-assert.false:{
-    if[x; fail "ASSERT FALSE | Expected ",.Q.s1[x]," to be a falsey value"]
- };
-
-// @brief Assert that x equals y.
-// @param x any Q object.
-// @param y any Q object.
-assert.eq:{
-    if[not x=y; fail "ASSERT EQUAL | Expected ",.Q.s1[x]," = ",.Q.s1 y]
- };
-
-
-// @brief Assert that x matches y.
-// @param x any Q object.
-// @param y any Q object.
-assert.match:{
-    if[not x~y; fail "ASSERT MATCH | Expected ",.Q.s1[x]," ~ ",.Q.s1 y]
- };
-
-// @brief Assert that function application raises an error.
-// @param f function Function to apply.
-// @param args list Function arguments.
-// @param err string Expected error.
-assert.fail:{[f;args;err]
-    if[(0h>type args) or args~(); args:enlist args];
-    .[
-        f;
-        args;
-        {if[not x like y; fail "ASSERT FAIL | Expected error ",.Q.s1[x],", but got ",.Q.s1 y]}[err;]
-    ]
- };
-
-testCheckTabExistence:{[]
-    initGenData[dbdir; `flat];
-
-    assert.true dbmaint.checkTabExistence[dbdir; `master];
-    assert.true dbmaint.checkTabExistence[dbdir; `daily];
-    assert.true dbmaint.checkTabExistence[dbdir; `trade];
-
-    rmrf .Q.dd[dbdir; start,`trade];
-    assert.fail[
-        dbmaint.checkTabExistence;
-        (dbdir; `trade);
-        "kdb+ object not found at: ", 1_string .Q.dd[dbdir;start,`trade]];
- };
-
-testCheckColFiles:{[]
-    initGenData[dbdir; `flat];
-
-    dbmaint.checkColFiles[dbdir; `master];
-    dbmaint.checkColFiles[dbdir; `daily];
-    dbmaint.checkColFiles[dbdir; `trade];
-
-  };
-
-testCheckColFilesNested:{[]
-    initGenData[dbdir; `splayed];
-
-    dbmaint.checkColFiles[dbdir; `master];
-
-    copy[.Q.dd[dbdir;`master`cusip]; .Q.dd[dbdir;`master`cusip2]];
-    assert.fail[dbmaint.checkColFiles; (dbdir; `master); "Unknown column file(s): cusip2"];
-    rmrf .Q.dd[dbdir; `master`cusip2];
-
-    copy[.Q.dd[dbdir;`2026.04.01`trade`size]; .Q.dd[dbdir;`2026.04.01`trade`size2]];
-    assert.fail[dbmaint.checkColFiles; (dbdir; `trade); "Unknown column file(s): size2"];
-    rmrf .Q.dd[dbdir; `trade`size2];
-
-    rmrf .Q.dd[dbdir; `master`cusip];
-    assert.fail[dbmaint.checkColFiles; (dbdir; `master); "Missing column file(s): cusip"];
-  };
-
-testCheckDotDEquality:{[]
-    initGenData[dbdir; `splayed];
-
-    .Q.dd[dbdir;`2026.04.02`trade`.d] set reverse get .Q.dd[dbdir;`2026.04.02`trade`.d];
-    assert.fail[dbmaint.checkDotDEquality; (dbdir; `trade);
-        ".d mismatch at: ", 1_string .Q.dd[dbdir;`2026.04.02`trade]];
-  };
-
-testListCols:{[]
-    initGenData[dbdir; `flat];
-
-    assert.fail[
-        dbmaint.listCols;
-        (dbdir; `nonExistingTab);
-        "kdb+ object not found at: ", 1_string .Q.dd[dbdir;end,`nonExistingTab]
-    ];
-
-    / TODO: more checks here, currently just verifying it runs without error
-    dbmaint.listCols[dbdir;`master];
-    dbmaint.listCols[dbdir;`daily];
-    dbmaint.listCols[dbdir;`trade];
- };
-
-testAddColFlat:{[]
-    initGenData[dbdir; `flat];
-
-    master: get .Q.dd[dbdir;`master];
-    dbmaint.addCol[dbdir;`master;`newCol;42];
-    dbmaint.addCol[dbdir;`master;`newSymCol;`mysym];
-    dbmaint.addCol[dbdir;`master;`newSymColMatch;`cusip];
-    dbmaint.addCol[dbdir;`master;`newStringCol; "string"];
-    assert.match[get .Q.dd[dbdir;`master]; (update newCol:42, newSymCol:`mysym, newSymColMatch:`cusip from master)
-        cross ([] newStringCol: enlist "string")];
- };
-
-testAddColSplay:{[]
-    initGenData[dbdir; `flat];
-
-    assert.fail[
-        dbmaint.addCol;
-        (dbdir;`daily;`open;0N);
-        "kdb+ object open found at: ", 1_string .Q.dd[dbdir;`daily]
-    ];
-
-    dailyColNames: dbmaint.listCols[dbdir;`daily];
-    dbmaint.addCol[dbdir;`daily;`newCol;42];
-    dbmaint.addCol[dbdir;`daily;`newSymCol;`mysym];
-    dbmaint.addCol[dbdir;`daily;`newSymColMatch;`cusip];
-    dbmaint.addCol[dbdir;`daily;`newStringCol; "string"];
-    assert.true all `newCol`newSymCol`newSymColMatch`newStringCol in key .Q.dd[dbdir;`daily];
-    assert.true all `newCol`newSymCol`newSymColMatch`newStringCol in get .Q.dd[dbdir;`daily`.d];
-    assert.true all 42=get .Q.dd[dbdir;`daily`newCol];
-    assert.true all `mysym=get .Q.dd[dbdir;`daily`newSymCol];
-    assert.true all `cusip=get .Q.dd[dbdir;`daily`newSymColMatch];
-    assert.true all "string" ~/: get .Q.dd[dbdir;`daily`newStringCol];
-    assert.match[([]); -21!.Q.dd[dbdir;`daily`newCol]];
-
-    assert.match[dbmaint.listCols[dbdir;`daily]; dailyColNames,`newCol`newSymCol`newSymColMatch`newStringCol];
- };
-
-testAddColSplayCompr:{[]
-    initGenData[dbdir; `flat];
-
-    dailyColNames: dbmaint.listCols[dbdir;`daily];
-    dbmaint.addCol[dbdir;`daily;`newCol;0N; ([compparam: 17 2 6])];
-    assert.true `newCol in key .Q.dd[dbdir;`daily];
-    assert.true `newCol in get .Q.dd[dbdir;`daily`.d];
-    assert.true all 0N=get .Q.dd[dbdir;`daily`newCol];
-    assert.match[2 17 6i; -3 sublist value -21!.Q.dd[dbdir;`daily`newCol]];
-
-    assert.match[dbmaint.listCols[dbdir;`daily]; dailyColNames,`newCol];
- };
-
-testAddColPart:{[]
-    initGenData[dbdir; `flat];
-
-    // No affect since column already exists
-    tradeColNames: dbmaint.listCols[dbdir;`trade];
-
-    res: .[dbmaint.addCol; (dbdir;`trade;`size;0N); ::];
-    if[not res like "kdb+ object size found at: *"];
-
-    dbmaint.addCol[dbdir;`trade;`newCol;0N];
-    {
-        assert.true `newCol in key x;
-        assert.true `newCol in get x,`.d;
-        assert.true all 0N=get x,`newCol
-    } each {.Q.dd[dbdir;x,`trade]} each start + til 1+ end - start;
-
-    dbmaint.addCol[dbdir;`trade;`newSymCol;`symvalues;([domain:`sym])];
-    {
-        assert.true `newSymCol in key x;
-        assert.true `newSymCol in get x,`.d;
-        assert.true all `symvalues=get x,`newSymCol
-    } each {.Q.dd[dbdir;x,`trade]} each start + til 1+ end - start;
-    assert.match[dbmaint.listCols[dbdir;`trade]; tradeColNames,`newCol`newSymCol];
- };
-
-testDelColFlat:{[]
-    initGenData[dbdir; `flat];
-
-    assert.fail[
-        dbmaint.delCol;
-        (dbdir;`master;`nonExistingCol);
-        "Column nonExistingCol does not exist in master"
-    ];
-
-    colNames: cols get .Q.dd[dbdir;`master];
-    dbmaint.delCol[dbdir;`master;`cusip];
-    assert.match[cols get .Q.dd[dbdir;`master]; colNames except `cusip];
- };
-
-testDelColSplay:{[]
-    initGenData[dbdir; `splayed];
-
-    assert.fail[
-        dbmaint.delCol;
-        (dbdir;`daily;`nonExistingCol);
-        "kdb+ object nonExistingCol not found at: ", 1_string .Q.dd[dbdir;`daily]
-    ];
-
-    colNames:get .Q.dd[dbdir;`daily`.d];
-    dbmaint.delCol[dbdir;`daily;`open];
-    assert.match[asc (key .Q.dd[dbdir;`daily]) except `.d; asc colNames except `open];
-    assert.match[get .Q.dd[dbdir;`daily`.d]; colNames except `open];
-
-    // Delete nested - should delete associated # file
-    colNames:get .Q.dd[dbdir;`master`.d];
-    dbmaint.delCol[dbdir;`master;`description];
-    assert.match[asc (key .Q.dd[dbdir;`master]) except `.d; asc colNames except `description, `$"description#"];
-    assert.match[get .Q.dd[dbdir;`master`.d]; colNames except `description];
- };
-
-testDelColPart:{[]
-     initGenData[dbdir; `flat];
-
-    res: .[dbmaint.delCol; (dbdir;`trade;`nonExistingCol); ::];
-    if[not res like "kdb+ object nonExistingCol not found at: *";
-        fail "ASSERT FAIL | Expected error message to contain 'kdb+ object nonExistingCol not found at: *', but got ", res];
-
-    dbmaint.delCol[dbdir;`trade;`size];
-    {
-        assert.false `size in key .Q.dd[dbdir;x,`trade];
-        assert.false `size in get .Q.dd[dbdir;x,`trade`.d];
-    } each start + til 1+ end - start;
- };
-
-testCopyColFlat:{[]
-    initGenData[dbdir; `flat];
-
-    assert.fail[
-        dbmaint.copyCol;
-        (dbdir;`master;`description;`description);
-        "Source and destination column names must be different"
-    ];
-
-    assert.fail[
-        dbmaint.copyCol;
-        (dbdir;`master;`nonExistingCol;`nonExistingColCopy);
-        "Column nonExistingCol does not exist in master"
-    ];
-
-    assert.fail[
-        dbmaint.copyCol;
-        (dbdir;`master;`cusip;`ex);
-        "Column ex exists in master"
-    ];
-
-    colNames: cols get .Q.dd[dbdir;`master];
-    dbmaint.copyCol[dbdir;`master;`cusip;`cusipCopy];
-    assert.match[cols get .Q.dd[dbdir;`master]; colNames,`cusipCopy];
-    assert.match[get[.Q.dd[dbdir;`master]]`cusip; get[.Q.dd[dbdir;`master]]`cusipCopy];
- };
-
-testCopyColSplay:{[]
-    initGenData[dbdir; `splayed];
-
-    assert.fail[
-        dbmaint.copyCol;
-        (dbdir;`daily;`nonExistingCol;`nonExistingColCopy);
-        "kdb+ object nonExistingCol not found at: ", 1_string .Q.dd[dbdir;`daily]
-    ];
-
-    assert.fail[
-        dbmaint.copyCol;
-        (dbdir;`daily;`open;`close);
-        "Column close exists in ", 1_string .Q.dd[dbdir;`daily]
-    ];
-
-    colNames: get .Q.dd[dbdir;`daily`.d];
-    dbmaint.copyCol[dbdir;`daily;`open;`openCopy];
-    assert.match[get .Q.dd[dbdir;`daily`.d]; colNames,`openCopy];
-    assert.match[get .Q.dd[dbdir;`daily`open]; get .Q.dd[dbdir;`daily`openCopy]];
-
-    // Copy nested - should copy associated # file
-    colNames: get .Q.dd[dbdir;`master`.d];
-    dbmaint.copyCol[dbdir;`master;`description;`descriptionCopy];
-    assert.match[get .Q.dd[dbdir;`master`.d]; colNames,`descriptionCopy];
-    assert.true all (`description,`$"description#") in key .Q.dd[dbdir;`master];
-    assert.match[get .Q.dd[dbdir;`master`description]; get .Q.dd[dbdir;`master`descriptionCopy]];
-    assert.match[get .Q.dd[dbdir;`master,`$"description#"]; get .Q.dd[dbdir;`master,`$"descriptionCopy#"]];
- };
-
-testCopyColPart:{[]
-    initGenData[dbdir; `flat];
-
-    res: .[dbmaint.copyCol; (dbdir;`trade;`nonExistingCol;`nonExistingColCopy); ::];
-    if[not res like "kdb+ object nonExistingCol not found at: *";
-        fail "ASSERT FAIL | Expected error message to contain 'kdb+ object nonExistingCol not found at: *', but got ", res];
-
-    assert.fail[
-        dbmaint.copyCol;
-        (dbdir;`trade;`size;`price);
-        "Column price exists in ", 1_string .Q.dd[dbdir;start, `trade]
-    ];
-
-    dbmaint.copyCol[dbdir;`trade;`size;`sizeCopy];
-    {
-        assert.true `sizeCopy in key .Q.dd[dbdir;x,`trade];
-        assert.true `sizeCopy in get .Q.dd[dbdir;x,`trade`.d];
-        assert.match[get .Q.dd[dbdir;(x;`trade;`sizeCopy)];get .Q.dd[dbdir;(x;`trade;`sizeCopy)]];
-    } each start + til 1+ end - start;
- };
-
-testRenameColFlat:{[]
-    initGenData[dbdir; `flat];
-
-    assert.fail[
-        dbmaint.renameCol;
-        (dbdir;`master;`description;`description);
-        "New column name must be different from old column name"
-    ];
-    assert.fail[
-        dbmaint.renameCol;
-        (dbdir;`master;`nonExistingCol;`nonExistingColCopy);
-        "Column nonExistingCol does not exist in master"
-    ];
-
-    assert.fail[
-        dbmaint.renameCol;
-        (dbdir;`master;`cusip;`ex);
-        "Column ex exists in master"
-    ];
-
-    colNames: cols get .Q.dd[dbdir;`master];
-    dbmaint.renameCol[dbdir;`master;`cusip;`cusipNew];
-    assert.match[cols get .Q.dd[dbdir;`master];@[colNames;colNames?`cusip;:;`cusipNew]];
- };
-
-testRenameColSplay:{[]
-    initGenData[dbdir; `splayed];
-
-    assert.fail[
-        dbmaint.renameCol;
-        (dbdir;`daily;`nonExistingCol;`nonExistingColCopy);
-        "kdb+ object nonExistingCol not found at: ", 1_string .Q.dd[dbdir;`daily]
-    ];
-
-    assert.fail[
-        dbmaint.renameCol;
-        (dbdir;`daily;`open;`close);
-        "Column close exists in ", 1_string .Q.dd[dbdir;`daily]
-    ];
-
-    colNames: get .Q.dd[dbdir;`daily`.d];
-    dbmaint.renameCol[dbdir;`daily;`open;`openNew];
-    assert.match[get .Q.dd[dbdir;`daily`.d]; @[colNames;colNames?`open;:;`openNew]];
-
-    // Copy nested - should copy associated # file
-    colNames: get .Q.dd[dbdir;`master`.d];
-    dbmaint.renameCol[dbdir;`master;`description;`descriptionCopy];
-    assert.match[get .Q.dd[dbdir;`master`.d]; @[colNames;colNames?`description;:;`descriptionCopy]];
-    assert.true all (`descriptionCopy,`$"descriptionCopy#") in key .Q.dd[dbdir;`master];
- };
-
-testRenameColPart:{[]
-    initGenData[dbdir; `flat];
-
-    res: .[dbmaint.renameCol; (dbdir;`trade;`nonExistingCol;`nonExistingColCopy); ::];
-    if[not res like "kdb+ object nonExistingCol not found at: *";
-        fail "ASSERT FAIL | Expected error message to contain 'kdb+ object nonExistingCol not found at: *', but got ", res];
-
-    assert.fail[
-        dbmaint.renameCol;
-        (dbdir;`trade;`size;`price);
-        "Column price exists in ", 1_string .Q.dd[dbdir;start, `trade]
-    ];
-
-    dbmaint.renameCol[dbdir;`trade;`size;`sizeNew];
-    {
-        assert.true `sizeNew in key .Q.dd[dbdir;x,`trade];
-        assert.true `sizeNew in get .Q.dd[dbdir;x,`trade`.d];
-        assert.false `size in key .Q.dd[dbdir;x,`trade];
-        assert.false `size in get .Q.dd[dbdir;x,`trade`.d];
-    } each start + til 1+ end - start;
- };
-
-testReorderColsFlat:{[]
-    initGenData[dbdir; `flat];
-
-    colNames: cols get .Q.dd[dbdir;`master];
-
-    assert.fail[
-        dbmaint.reorderCols;
-        (dbdir;`master;`unknownCol);
-        "Unknown column(s): unknownCol"
-    ];
-
-    dbmaint.reorderCols[dbdir;`master;reverse colNames];
-    assert.match[cols get .Q.dd[dbdir;`master]; reverse colNames];
-
-    // Only named columns are reordered
-    colNames: cols get .Q.dd[dbdir;`master];
-    dbmaint.reorderCols[dbdir;`master;-3#colNames];
-    assert.match[cols get .Q.dd[dbdir;`master]; (-3#colNames), -3_colNames];
- };
-
-testReorderColsSplay:{[]
-    initGenData[dbdir; `splayed];
-
-    assert.fail[
-        dbmaint.reorderCols;
-        (dbdir;`master;`unknownCol);
-        "Unknown column(s): unknownCol"
-    ];
-
-    colNames: get .Q.dd[dbdir;`master`.d];
-    dbmaint.reorderCols[dbdir;`master;reverse colNames];
-    assert.match[get .Q.dd[dbdir;`master`.d]; reverse colNames];
-
-    // Only named columns are reordered
-    colNames: get .Q.dd[dbdir;`daily`.d];
-    dbmaint.reorderCols[dbdir;`daily;-2#colNames];
-    assert.match[get .Q.dd[dbdir;`daily`.d]; (-2#colNames), -2_colNames];
- };
-
-testReorderColsPart:{[]
-    initGenData[dbdir; `splayed];
-
-    assert.fail[
-        dbmaint.reorderCols;
-        (dbdir;`trade;`unknownCol);
-        "Unknown column(s): unknownCol"
-    ];
-
-    colNames: get .Q.dd[dbdir;start,`trade`.d];
-    dbmaint.reorderCols[dbdir;`trade;reverse colNames];
-    colNames {assert.match[get .Q.dd[dbdir; y,`trade`.d]; reverse x]}/: start + til 1+ end - start;
-
-    // Only named columns are reordered
-    colNames: get .Q.dd[dbdir;start,`trade`.d];
-    dbmaint.reorderCols[dbdir;`trade;-2#colNames];
-    colNames {assert.match[get .Q.dd[dbdir; y,`trade`.d]; (-2#x), -2_x]}/: start + til 1+ end - start;
- };
-
-
-testFnColFlat:{[]
-    initGenData[dbdir; `flat];
-
-    assert.fail[
-        dbmaint.fnCol;
-        (dbdir;`master;`nonExistingCol;10*);
-        "Column nonExistingCol does not exist in master"
-    ];
-
-    issueprice:get[.Q.dd[dbdir;`master]]`issueprice;
-    description:get[.Q.dd[dbdir;`master]]`description;
-
-    dbmaint.fnCol[dbdir;`master;`issueprice;10*];
-    dbmaint.fnCol[dbdir;`master;`description;upper];
-    assert.match[10*issueprice;get[.Q.dd[dbdir;`master]]`issueprice];
-    assert.match[upper description;get[.Q.dd[dbdir;`master]]`description];
- };
-
-testFnColSplay:{[]
-    initGenData[dbdir; `flat];
-
-    assert.fail[
-        dbmaint.fnCol;
-        (dbdir;`daily;`nonExistingCol;10*);
-        "kdb+ object nonExistingCol not found at: ", 1_string .Q.dd[dbdir;`daily]
-    ];
-
-    open:get .Q.dd[dbdir;`daily`open];
-
-    dbmaint.fnCol[dbdir;`daily;`open;10*];
-    assert.match[10*open;get .Q.dd[dbdir;`daily`open]];
- };
-
-testFnColPart:{[]
-    initGenData[dbdir; `flat];
-
-    res: .[dbmaint.fnCol; (dbdir;`trade;`nonExistingCol;10*); ::];
-    if[not res like "kdb+ object nonExistingCol not found at: *";
-        fail "ASSERT FAIL | Expected error message to contain 'kdb+ object nonExistingCol'"];
-
-    size:{get .Q.dd[dbdir;(x;`trade;`size)]} each start + til 1+ end - start;
-
-    dbmaint.fnCol[dbdir;`trade;`size;10*];
-    size {
-        assert.match[10*x;get .Q.dd[dbdir;(y;`trade;`size)]];
-    }' start + til 1+ end - start;
- };
-
-testCastColFlat:{[]
-    initGenData[dbdir; `flat];
-
-    assert.fail[
-        dbmaint.castCol;
-        (dbdir;`master;`nonExistingCol;"f");
-        "Column nonExistingCol does not exist in master"
-    ];
-
-    issueprice:get[.Q.dd[dbdir;`master]]`issueprice;
-    assert.eq[9h;type issueprice];
-    dbmaint.castCol[dbdir;`master;`issueprice;"e"];
-    assert.match[`real$issueprice;get[.Q.dd[dbdir;`master]]`issueprice];
- };
-
-testCastColSplay:{[]
-    initGenData[dbdir; `flat];
-
-    assert.fail[
-        dbmaint.castCol;
-        (dbdir;`daily;`nonExistingCol;"f");
-        "kdb+ object nonExistingCol not found at: ", 1_string .Q.dd[dbdir;`daily]
-    ];
-
-    open:get .Q.dd[dbdir;`daily`open];
-    assert.eq[9h;type open];
-    dbmaint.castCol[dbdir;`daily;`open;"e"];
-    assert.match[`real$open;get .Q.dd[dbdir;`daily`open]];
- };
-
-testCastColPart:{[]
-    initGenData[dbdir; `flat];
-
-    res: .[dbmaint.castCol; (dbdir;`trade;`nonExistingCol;"f"); ::];
-    if[not res like "kdb+ object nonExistingCol not found at: *";
-        fail "ASSERT FAIL | Expected error message to contain 'kdb+ object nonExistingCol'"];
-
-    size:{get .Q.dd[dbdir;(x;`trade;`size)]} each start + til 1+ end - start;
-    {assert.eq[7h;type x]} each size;
-    dbmaint.castCol[dbdir;`trade;`size;"e"];
-    size {
-        assert.match[`real$x;get .Q.dd[dbdir;(y;`trade;`size)]];
-    }' start + til 1+ end - start;
- };
-
-testAttrFlat:{[]
-    initGenData[dbdir; `flat];
-
-    assert.fail[
-        dbmaint.setAttr;
-        (dbdir;`master;`nonExistingCol;`s);
-        "Column nonExistingCol does not exist in master"
-    ];
-
-    assert.eq[`;attr get[.Q.dd[dbdir;`master]]`cusip];
-    dbmaint.setAttr[dbdir;`master;`cusip;`g];
-    assert.eq[`g;attr get[.Q.dd[dbdir;`master]]`cusip];
-
-    dbmaint.rmAttr[dbdir;`master;`cusip];
-    assert.eq[`;attr get[.Q.dd[dbdir;`master]]`cusip];
- };
-
-testAttrSplay:{[]
-    initGenData[dbdir; `flat];
-
-    assert.fail[
-        dbmaint.setAttr;
-        (dbdir;`daily;`nonExistingCol;`s);
-        "kdb+ object nonExistingCol not found at: ", 1_string .Q.dd[dbdir;`daily]
-    ];
-
-    assert.eq[`;attr get .Q.dd[dbdir;`daily`open]];
-    dbmaint.setAttr[dbdir;`daily;`open;`g];
-    assert.eq[`g;attr get .Q.dd[dbdir;`daily`open]];
-
-    dbmaint.rmAttr[dbdir;`daily;`open];
-    assert.eq[`;attr get .Q.dd[dbdir;`daily`open]];
- };
-
-testAttrPart:{[]
-    initGenData[dbdir; `flat];
-
-    res: .[dbmaint.setAttr; (dbdir;`trade;`nonExistingCol;`s); ::];
-    if[not res like "kdb+ object nonExistingCol not found at: *";
-        fail "ASSERT FAIL | Expected error message to contain 'kdb+ object nonExistingCol'"];
-
-    {assert.eq[`;attr get .Q.dd[dbdir;(x;`trade;`size)]]} each start + til 1+ end - start;
-    dbmaint.setAttr[dbdir;`trade;`size;`g];
-    {assert.eq[`g;attr get .Q.dd[dbdir;(x;`trade;`size)]]} each start + til 1+ end - start;
-
-    dbmaint.rmAttr[dbdir;`trade;`size];
-    {assert.eq[`;attr get .Q.dd[dbdir;(x;`trade;`size)]]} each start + til 1+ end - start;
- };
-
-testAddMissingColsPart:{[]
-    initGenData[dbdir; `flat];
-
-    colNames: get .Q.dd[dbdir;start,`trade`.d];
-    goodTdir:`$string[.Q.dd[dbdir;start,`trade]],"Copy";
-    rcopy[.Q.dd[dbdir;start,`trade];goodTdir];
-
-    // Single missing column
-    dbmaint.delCol[dbdir;`trade;`size];
-    assert.match[dbmaint.listCols[dbdir;`trade]; colNames except `size];
-    dbmaint.addMissingCols[dbdir;`trade;goodTdir];
-    assert.match[dbmaint.listCols[dbdir;`trade]; colNames];
-    assert.match[2_-21!.Q.dd[dbdir;start,`trade`size]; 2_-21!.Q.dd[goodTdir;`size]];
-
-    // Multiple missing columns
-    dbmaint.delCol[dbdir;`trade;] each `size`price`stop;
-    assert.match[dbmaint.listCols[dbdir;`trade]; colNames except `size`price`stop];
-    dbmaint.addMissingCols[dbdir;`trade;goodTdir];
-    assert.match[dbmaint.listCols[dbdir;`trade]; colNames];
-    assert.match[2_-21!.Q.dd[dbdir;start,`trade`size]; 2_-21!.Q.dd[goodTdir;`size]];
-    assert.match[2_-21!.Q.dd[dbdir;start,`trade`price]; 2_-21!.Q.dd[goodTdir;`price]];
-    assert.match[2_-21!.Q.dd[dbdir;start,`trade`stop]; 2_-21!.Q.dd[goodTdir;`stop]];
- };
-
-testAddMissingColsPartCompr:{[]
-    initGenData[dbdir; `flat];
-
-    colNames: get .Q.dd[dbdir;start,`trade`.d];
-    goodTdir:`$string[.Q.dd[dbdir;start,`trade]],"Copy";
-    rcopy[.Q.dd[dbdir;start,`trade];goodTdir];
-    (.Q.dd[goodTdir;`size], 17, 2, 6) set get .Q.dd[goodTdir;`size];
-    (.Q.dd[goodTdir;`price], 17, 2, 5) set get .Q.dd[goodTdir;`price];
-    (.Q.dd[goodTdir;`stop], 17, 2, 4) set get .Q.dd[goodTdir;`stop];
-
-
-    // Single missing column
-    dbmaint.delCol[dbdir;`trade;`size];
-    assert.match[dbmaint.listCols[dbdir;`trade]; colNames except `size];
-    dbmaint.addMissingCols[dbdir;`trade;goodTdir];
-    assert.match[dbmaint.listCols[dbdir;`trade]; colNames];
-    assert.match[2_-21!.Q.dd[dbdir;start,`trade`size]; 2_-21!.Q.dd[goodTdir;`size]];
-
-    // Multiple missing columns
-    dbmaint.delCol[dbdir;`trade;] each `size`price`stop;
-    assert.match[dbmaint.listCols[dbdir;`trade]; colNames except `size`price`stop];
-    dbmaint.addMissingCols[dbdir;`trade;goodTdir];
-    assert.match[dbmaint.listCols[dbdir;`trade]; colNames];
-    assert.match[2_-21!.Q.dd[dbdir;start,`trade`size]; 2_-21!.Q.dd[goodTdir;`size]];
-    assert.match[2_-21!.Q.dd[dbdir;start,`trade`price]; 2_-21!.Q.dd[goodTdir;`price]];
-    assert.match[2_-21!.Q.dd[dbdir;start,`trade`stop]; 2_-21!.Q.dd[goodTdir;`stop]];
- };
-
-
-
-testAddTabFlat:{[]
-    initGenData[dbdir; `flat];
-
-    schemaFlat:([] sym :`$(); floatCol:"f"$(); intCol:"i"$());
-    dbmaint.addTab[dbdir;`flatTable; schemaFlat; `flat];
-    assert.match[schemaFlat; get .Q.dd[dbdir; `flatTable]];
-
- };
-
-testAddTabSplay:{[]
-    initGenData[dbdir; `splayed];
-
-    schemaSplay:([] sym :`$(); realCol:"e"$(); longCol:"j"$());
-    dbmaint.addTab[dbdir;`splayedTable; schemaSplay;`splayed];
-    assert.true `splayedTable in key dbdir;
-    assert.match[dbmaint.listCols[dbdir;`splayedTable]; cols schemaSplay];
- };
-
-testAddTabSplayComprList:{[]
-    initGenData[dbdir; `splayed];
-
-    schemaSplay:([] sym :`$(); realCol:"e"$(); longCol:"j"$());
-    dbmaint.addTab[dbdir;`splayedTable; schemaSplay;`splayed; ([compparam: 17 2 6])];
-    assert.true `splayedTable in key dbdir;
-    assert.match[dbmaint.listCols[dbdir;`splayedTable]; cols schemaSplay];
-    assert.match[2 17 6i; -3 sublist value -21!.Q.dd[dbdir;`splayedTable`sym]];
-    assert.match[2 17 6i; -3 sublist value -21!.Q.dd[dbdir;`splayedTable`realCol]];
-    assert.match[2 17 6i; -3 sublist value -21!.Q.dd[dbdir;`splayedTable`longCol]];
- };
-
-testAddTabSplayComprDict:{[]
-    initGenData[dbdir; `splayed];
-
-    schemaSplay:([] sym :`$(); realCol:"e"$(); longCol:"j"$());
-    dbmaint.addTab[dbdir;`splayedTable; schemaSplay;`splayed; ([compparam: ``realCol`longCol!(0 0 0; 17 2 6; 16 2 5)])];
-    assert.true `splayedTable in key dbdir;
-    assert.match[dbmaint.listCols[dbdir;`splayedTable]; cols schemaSplay];
-    assert.match[([]); -21!.Q.dd[dbdir;`splayedTable`sym]];
-    assert.match[2 17 6i; -3 sublist value -21!.Q.dd[dbdir;`splayedTable`realCol]];
-    assert.match[2 16 5i; -3 sublist value -21!.Q.dd[dbdir;`splayedTable`longCol]];
- };
-
-testAddTabPart:{[]
-    initGenData[dbdir; `flat];
-
-    schema:([] sym:`$(); ap:"f"$(); bp:"f"$());
-    dbmaint.addTab[dbdir;`quote; schema;`partitioned;([domain: `sym])];
-    {assert.true `quote in key .Q.dd[dbdir;x]} each start + til 1+ end - start;
-    assert.match[dbmaint.listCols[dbdir;`quote]; cols schema];
- };
-
-testDelTabFlat:{[]
-    initGenData[dbdir; `flat];
-
-    res: .[dbmaint.delTab; (dbdir;`nonExistingTab); ::];
-    if[not res like "kdb+ object not found at: *";
-        fail "ASSERT FAIL | Expected error message to contain 'kdb+ object not found at: *', but got ", res];
-
-    dbmaint.delTab[dbdir;`master];
-    assert.false `master in key dbdir;
- };
-
-testDelTabSplay:{[]
-    initGenData[dbdir; `splayed];
-
-    dbmaint.delTab[dbdir;`master];
-    assert.false `master in key dbdir;
- };
-
-testDelTabPart:{[]
-    initGenData[dbdir; `splayed];
-
-    dbmaint.delTab[dbdir;`trade];
-    {assert.false `trade in key .Q.dd[dbdir;x]} each start + til 1+ end - start;
- };
-
-testRenameTabFlat:{[]
-    initGenData[dbdir; `flat];
-
-    assert.fail[
-        dbmaint.renameTab;
-        (dbdir;`master;`master);
-        "New table name must be different from old table name"
-    ];
-
-    res: .[dbmaint.renameTab; (dbdir;`nonExistingTab;`newTab); ::];
-    if[not res like "kdb+ object not found at: *";
-        fail "ASSERT FAIL | Expected error message to contain 'kdb+ object not found at: *', but got ", res];
-
-    assert.fail[
-        dbmaint.renameTab;
-        (dbdir;`master;`exnames);
-        "kdb+ object exnames found at: ", 1_string dbdir
-    ];
-    dbmaint.renameTab[dbdir;`master;`masterRenamed];
-    assert.false `master in key dbdir;
-    assert.true `masterRenamed in key dbdir;
-
- };
-testRenameTabSplay:{[]
-    initGenData[dbdir; `splayed];
-
-    res: .[dbmaint.renameTab; (dbdir;`nonExistingTab;`newTab); ::];
-    if[not res like "kdb+ object not found at: *";
-        fail "ASSERT FAIL | Expected error message to contain 'kdb+ object not found at: *', but got ", res];
-
-    assert.fail[
-        dbmaint.renameTab;
-        (dbdir;`master;`exnames);
-        "kdb+ object exnames found at: ", 1_string dbdir
-    ];
-    dbmaint.renameTab[dbdir;`master;`masterRenamed];
-    assert.false `master in key dbdir;
-    assert.true `masterRenamed in key dbdir;
- };
-
-testRenameTabPart:{[]
-    rmrf dbdir;
-    buildPersistedDB[dbdir; ([tbls: `trade`quote`daily; start; end; mastertype: `splayed])];
-
-    res: .[dbmaint.renameTab; (dbdir;`nonExistingTab;`newTab); ::];
-    if[not res like "kdb+ object not found at: *";
-        fail "ASSERT FAIL | Expected error message to contain 'kdb+ object not found at: *', but got ", res];
-
-    res: .[dbmaint.renameTab; (dbdir;`trade;`quote); ::];
-    if[not res like "kdb+ object found at: *";
-        fail "ASSERT FAIL | Expected error message to contain 'kdb+ object found at: *', but got ", res];
-
-    dbmaint.renameTab[dbdir;`trade;`tradeRenamed];
-    {assert.false `trade in key .Q.dd[dbdir;x]} each start + til 1+ end - start;
-    {assert.true `tradeRenamed in key .Q.dd[dbdir;x]} each start + til 1+ end - start;
- };
-
-testCopyTabFlat:{[]
-    initGenData[dbdir; `flat];
-
-    assert.fail[
-        dbmaint.copyTab;
-        (dbdir;`master;`master);
-        "Target table name must be different from source table name"
-    ];
-
-    res: .[dbmaint.copyTab; (dbdir;`nonExistingTab;`newTab); ::];
-    if[not res like "kdb+ object not found at: *";
-        fail "ASSERT FAIL | Expected error message to contain 'kdb+ object not found at: *', but got ", res];
-
-    assert.fail[
-        dbmaint.copyTab;
-        (dbdir;`master;`exnames);
-        "kdb+ object exnames found at: ", 1_string dbdir
-    ];
-    dbmaint.copyTab[dbdir;`master;`masterCopied];
-    assert.true `master in key dbdir;
-    assert.true `masterCopied in key dbdir;
-
- };
-testCopyTabSplay:{[]
-    initGenData[dbdir; `splayed];
-
-    res: .[dbmaint.copyTab; (dbdir;`nonExistingTab;`newTab); ::];
-    if[not res like "kdb+ object not found at: *";
-        fail "ASSERT FAIL | Expected error message to contain 'kdb+ object not found at: *', but got ", res];
-
-    assert.fail[
-        dbmaint.copyTab;
-        (dbdir;`master;`exnames);
-        "kdb+ object exnames found at: ", 1_string dbdir
-    ];
-    dbmaint.copyTab[dbdir;`master;`masterCopied];
-    assert.true `master in key dbdir;
-    assert.true `masterCopied in key dbdir;
- };
-
-testCopyTabPart:{[]
-    rmrf dbdir;
-    buildPersistedDB[dbdir; ([tbls: `trade`quote`daily; start; end; mastertype: `splayed])];
-
-    res: .[dbmaint.copyTab; (dbdir;`nonExistingTab;`newTab); ::];
-    if[not res like "kdb+ object not found at: *";
-        fail "ASSERT FAIL | Expected error message to contain 'kdb+ object not found at: *', but got ", res];
-
-    res: .[dbmaint.copyTab; (dbdir;`trade;`quote); ::];
-    if[not res like "kdb+ object found at: *";
-        fail "ASSERT FAIL | Expected error message to contain 'kdb+ object found at: *', but got ", res];
-
-    dbmaint.copyTab[dbdir;`trade;`tradeCopied];
-    {assert.true `trade in key .Q.dd[dbdir;x]} each start + til 1+ end - start;
-    {assert.true `tradeCopied in key .Q.dd[dbdir;x]} each start + til 1+ end - start;
- };
-
-testCheckTabExistence[]
-testCheckColFiles[]
-testCheckColFilesNested[]
-testCheckDotDEquality[]
-testListCols[]
-
-testAddTabFlat[]
-testAddTabSplay[]
-testAddTabSplayComprList[]
-testAddTabSplayComprDict[]
-testAddTabPart[]
-
-testDelTabFlat[]
-testDelTabSplay[]
-testDelTabPart[]
-
-testRenameTabFlat[]
-testRenameTabSplay[]
-testRenameTabPart[]
-
-testCopyTabFlat[]
-testCopyTabSplay[]
-testCopyTabPart[]
-
-testAddColFlat[]
-testAddColSplay[]
-testAddColSplayCompr[]
-testAddColPart[]
-
-testDelColFlat[]
-testDelColSplay[]
-testDelColPart[]
-
-testCopyColFlat[]
-testCopyColSplay[]
-testCopyColPart[]
-
-testRenameColFlat[]
-testRenameColSplay[]
-testRenameColPart[]
-
-testReorderColsFlat[]
-testReorderColsSplay[]
-testReorderColsPart[]
-
-testFnColFlat[]
-testFnColSplay[]
-testFnColPart[]
-
-testCastColFlat[]
-testCastColSplay[]
-testCastColPart[]
-
-testAttrFlat[]
-testAttrSplay[]
-testAttrPart[]
-
-testAddMissingColsPart[]
-testAddMissingColsPartCompr[]
-
-rmrf dbdir
-
--1 "All tests passed";
-
-if[not "-debug" in .z.x; exit 0]
+t.setDefaults ([verbose: 0b]);
+
+
+t.feature`logger
+
+t.assertMatch[{`info`warn`error`setlvl inter key .dbt.m.getLogger[]}; `info`warn`error`setlvl; ([name: "default logger is created by kx.log"])]
+t.assertError[{.dbt.m.setLogger 1}; "ELOGGER: Logger must be a dictionary"; ([name: "logger must be a dictionary"])]
+t.assertError[{.dbt.m.setLogger ([info:{[x]}])}; "ELOGGER: Logger must have info, warn and error functions"; ([name: "logger must have info, warn and error"])]
+t.assertMatch[{.dbt.m.setLogger .dbt.quiet; .dbt.m.getLogger[]}; .dbt.quiet; ([name: "getLogger returns the logger set by setLogger"])]
+
+t.before[{.dbt.init`flat}]
+t.assertMatch[{
+    lines: .dbt.withLog {.dbt.m.addCol[.dbt.db;`daily;`newCol;42]};
+    (first lines; last lines like "info addCol completed in *")};
+  ("info addCol[",(.Q.s1 .dbt.db),"; `daily; `newCol; 42] started"; 1b);
+  ([name: "start and completion are logged"])]
+t.assertMatch[{
+    lines: .dbt.withLog {.dbt.m.addCol[.dbt.db;`daily;`newCol;42]};
+    last lines};
+  "error addCol failed: EEXIST: kdb+ object newCol found at: ", 1_string .Q.dd[.dbt.db;`daily];
+  ([name: "failure is logged"])]
+t.assertError[{.dbt.m.addCol[.dbt.db;`daily;`newCol;42]};
+  "EEXIST: kdb+ object newCol found at: ", 1_string .Q.dd[.dbt.db;`daily];
+  ([name: "error is signalled to the caller after it is logged"])]
+t.assertTrue[{
+    lines: .dbt.withLog {.dbt.m.addTab[.dbt.db;`big; ([] a: til 1000); `splayed]};
+    first[lines] ~ "info addTab[",(.Q.s1 .dbt.db),"; `big; <table of 1000 rows>; `splayed] started"};
+  ([name: "table parameters are summarised in the log"])]
+
+
+t.feature`checkTabExistence
+t.before[{.dbt.init`flat}]
+
+t.assertTrue[{.dbt.m.checkTabExistence[.dbt.db; `master]}; ([name: "flat table"])]
+t.assertTrue[{.dbt.m.checkTabExistence[.dbt.db; `daily]}; ([name: "splayed table"])]
+t.assertTrue[{.dbt.m.checkTabExistence[1_string .dbt.db; `trade]}; ([name: "partitioned table, db as string"])]
+t.assertTrue[{.dbt.errPrefix[{.dbt.m.checkTabExistence[.dbt.db; `quote]}; "ENOTFOUND: kdb+ object not found at: ", ", " sv 1_' string .dbt.tpaths`quote]}; ([name: "table missing from all partitions"])]
+t.assertError[{.dbt.rmrf .Q.dd[.dbt.db; .dbt.start,`trade]; .dbt.m.checkTabExistence[.dbt.db; `trade]};
+  "ENOTFOUND: kdb+ object not found at: ", 1_string .Q.dd[.dbt.db; .dbt.start,`trade];
+  ([name: "table missing from a partition"])]
+
+
+t.feature`checkColFiles
+t.before[{.dbt.init`splayed}]
+
+t.assertTrue[{.dbt.m.checkColFiles[.dbt.db; `master]}; ([name: "splayed table with nested column"])]
+t.assertTrue[{.dbt.m.checkColFiles[.dbt.db; `trade]}; ([name: "partitioned table"])]
+t.assertError[{.dbt.copy[.Q.dd[.dbt.db;`master`cusip]; .Q.dd[.dbt.db;`master`cusip2]]; .dbt.m.checkColFiles[.dbt.db; `master]};
+  "ECOLFILES: Unknown column file(s): cusip2"; ([name: "unknown column file"])]
+t.assertError[{.dbt.rmrf .Q.dd[.dbt.db;`master`cusip2]; .dbt.copy[.Q.dd[.dbt.db;`master,`$"description#"]; .Q.dd[.dbt.db;`master,`$"foo#"]]; .dbt.m.checkColFiles[.dbt.db; `master]};
+  "ECOLFILES: Unknown column file(s): foo"; ([name: "unknown nested column file"])]
+t.assertError[{.dbt.rmrf .Q.dd[.dbt.db;`master,`$"foo#"]; .dbt.copy[.Q.dd[.dbt.db;.dbt.start,`trade`size]; .Q.dd[.dbt.db;.dbt.start,`trade`size2]]; .dbt.m.checkColFiles[.dbt.db; `trade]};
+  "ECOLFILES: Unknown column file(s): size2"; ([name: "unknown column file in a partition"])]
+t.assertError[{.dbt.rmrf .Q.dd[.dbt.db;.dbt.start,`trade`size2]; .dbt.rmrf .Q.dd[.dbt.db;`master`cusip]; .dbt.m.checkColFiles[.dbt.db; `master]};
+  "ECOLFILES: Missing column file(s): cusip"; ([name: "missing column file"])]
+
+t.feature`checkColFilesFlat
+t.before[{.dbt.init`flat}]
+
+t.assertFalse[{.dbt.m.checkColFiles[.dbt.db; `master]}; ([name: "not applicable to flat tables"])]
+
+
+t.feature`checkDotDEquality
+t.before[{.dbt.init`splayed}]
+
+t.assertTrue[{.dbt.m.checkDotDEquality[.dbt.db; `trade]}; ([name: "equal .d files"])]
+t.assertFalse[{.dbt.m.checkDotDEquality[.dbt.db; `daily]}; ([name: "not applicable to splayed tables"])]
+t.assertError[{
+    p: .Q.dd[.dbt.db;`2026.04.02`trade`.d];
+    p set reverse get p;
+    .dbt.m.checkDotDEquality[.dbt.db; `trade]};
+  "EDOTD: .d mismatch at: ", 1_string .Q.dd[.dbt.db;`2026.04.02`trade];
+  ([name: "mismatching .d file"])]
+
+
+t.feature`listCols
+t.before[{.dbt.init`flat}]
+
+t.assertError[{.dbt.m.listCols[.dbt.db; `nonExistingTab]};
+  "ENOTFOUND: kdb+ object not found at: ", 1_string .Q.dd[.dbt.db; .dbt.end,`nonExistingTab];
+  ([name: "non-existing table"])]
+t.assertMatch[{.dbt.m.listCols[.dbt.db; `master]}; cols get .Q.dd[.dbt.db;`master]; ([name: "flat table"])]
+t.assertMatch[{.dbt.m.listCols[.dbt.db; `daily]}; get .Q.dd[.dbt.db;`daily`.d]; ([name: "splayed table"])]
+t.assertMatch[{.dbt.m.listCols[.dbt.db; `trade]}; get .Q.dd[.dbt.db;.dbt.end,`trade`.d]; ([name: "partitioned table"])]
+
+
+t.feature`addTab
+t.before[{.dbt.init`splayed}]
+
+t.assertMatch[{
+    .dbt.m.addTab[.dbt.db; `flatTable; ([] sym:`a`b; floatCol: 1 2f); `flat];
+    get .Q.dd[.dbt.db; `flatTable]};
+  ([] sym:`a`b; floatCol: 1 2f);
+  ([name: "flat table"])]
+t.assertMatch[{
+    .dbt.m.addTab[.dbt.db; `splayedTable; ([] sym:`x`y; realCol: 1 2e; longCol: 3 4); `splayed];
+    r: select from get .Q.dd[.dbt.db; `splayedTable`];
+    (type r`sym; value r`sym; r`realCol; r`longCol)};
+  (20h; `x`y; 1 2e; 3 4);
+  ([name: "splayed table is enumerated against sym"])]
+t.assertTrue[{.dbt.noAux .dbt.db}; ([name: "staging area is removed"])]
+t.assertError[{.dbt.m.addTab[.dbt.db; `splayedTable; ([] a: 1 2); `splayed]};
+  "EEXIST: kdb+ object found at: ", 1_string .Q.dd[.dbt.db; `splayedTable];
+  ([name: "existing splayed table is not overwritten"])]
+t.assertMatch[{
+    .dbt.m.addTab[.dbt.db; `quote; ([] sym:`$(); ap:"f"$(); bp:"f"$()); `partitioned; ([domain: `sym])];
+    ({`quote in key .Q.dd[.dbt.db;x]} each .dbt.dates; .dbt.m.listCols[.dbt.db;`quote])};
+  (111b; `sym`ap`bp);
+  ([name: "partitioned table"])]
+t.assertTrue[{.dbt.noAux .dbt.db}; ([name: "staging area of partitioned table is removed"])]
+t.assertTrue[{.dbt.errPrefix[{.dbt.m.addTab[.dbt.db; `quote; ([] a: 1 2); `partitioned]}; "EEXIST: kdb+ object found at: ", ", " sv 1_' string .dbt.tpaths`quote]}; ([name: "existing partitioned table is not overwritten"])]
+t.assertMatch[{
+    .dbt.m.addTab[.dbt.db; `newsym; ([] s:`brandNewSym1`brandNewSym2); `splayed; ([domain: `mysym])];
+    (get .Q.dd[.dbt.db;`mysym]; value get .Q.dd[.dbt.db;`newsym`s])};
+  2#enlist `brandNewSym1`brandNewSym2;
+  ([name: "symbols are enumerated against the given domain"])]
+t.assertError[{.dbt.m.addTab[.dbt.db; `x; ([] a: 1 2)]};
+  "EARGS: four or five parameters must be passed to addTab";
+  ([name: "wrong number of parameters"])]
+
+t.feature`addTabCompr
+t.before[{.dbt.init`splayed}]
+
+t.assertMatch[{
+    .dbt.m.addTab[.dbt.db; `splayedTable; ([] sym:`$(); realCol:"e"$(); longCol:"j"$()); `splayed; ([compparam: 17 2 6])];
+    {-3 sublist value -21!.Q.dd[.dbt.db;`splayedTable,x]} each `sym`realCol`longCol};
+  3#enlist 2 17 6i;
+  ([name: "compression triple"])]
+t.assertMatch[{
+    .dbt.m.addTab[.dbt.db; `splayedTable2; ([] sym:`$(); realCol:"e"$(); longCol:"j"$()); `splayed; ([compparam: ``realCol`longCol!(0 0 0; 17 2 6; 16 2 5)])];
+    (-21!.Q.dd[.dbt.db;`splayedTable2`sym]; {-3 sublist value -21!.Q.dd[.dbt.db;`splayedTable2,x]} each `realCol`longCol)};
+  (([]); (2 17 6i; 2 16 5i));
+  ([name: "compression dictionary"])]
+t.assertMatch[{
+    .dbt.m.addTab[.dbt.db; `quote; ([] sym:`a`b; ap:1 2f); `partitioned; ([compparam: 17 2 6])];
+    {-3 sublist value -21!.Q.dd[.dbt.db;x,`quote`ap]} each .dbt.dates};
+  3#enlist 2 17 6i;
+  ([name: "compressed partitioned table"])]
+
+
+t.feature`delTab
+t.before[{.dbt.init`flat}]
+
+t.assertTrue[{.dbt.errPrefix[{.dbt.m.delTab[.dbt.db; `nonExistingTab]}; "ENOTFOUND: kdb+ object not found at: ", ", " sv 1_' string .dbt.tpaths`nonExistingTab]}; ([name: "non-existing table"])]
+t.assertFalse[{.dbt.m.delTab[.dbt.db; `master]; `master in key .dbt.db}; ([name: "flat table"])]
+t.assertFalse[{.dbt.m.delTab[.dbt.db; `daily]; `daily in key .dbt.db}; ([name: "splayed table"])]
+t.assertMatch[{.dbt.m.delTab[.dbt.db; `trade]; {`trade in key .Q.dd[.dbt.db;x]} each .dbt.dates}; 000b; ([name: "partitioned table"])]
+t.assertTrue[{.dbt.noAux .dbt.db}; ([name: "trash is removed"])]
+
+t.feature`delTabOrder
+t.before[{.dbt.init`flat}]
+
+t.assertMatch[{
+    lines: .dbt.withLog {.dbt.m.delTab[.dbt.db; `trade]};
+    first lines where lines like "info Removed table *"};
+  "info Removed table ", 1_string .Q.dd[.dbt.db; .dbt.end,`trade];
+  ([name: "most recent partition is removed first"])]
+
+
+t.feature`renameTab
+t.before[{.dbt.init`flat}]
+
+t.assertError[{.dbt.m.renameTab[.dbt.db;`master;`master]};
+  "ESAME: New table name must be different from old table name"; ([name: "same name"])]
+t.assertTrue[{.dbt.errPrefix[{.dbt.m.renameTab[.dbt.db;`nonExistingTab;`newTab]}; "ENOTFOUND: kdb+ object not found at: ", ", " sv 1_' string .dbt.tpaths`nonExistingTab]}; ([name: "non-existing table"])]
+t.assertError[{.dbt.m.renameTab[.dbt.db;`master;`exnames]};
+  "EEXIST: kdb+ object exnames found at: ", 1_string .dbt.db; ([name: "target exists"])]
+t.assertError[{.dbt.m.renameTab[.dbt.db;`master;`select]};
+  "ENAME: Invalid name: select"; ([name: "invalid name"])]
+t.assertMatch[{.dbt.m.renameTab[.dbt.db;`master;`masterRenamed]; `master`masterRenamed in key .dbt.db}; 01b; ([name: "flat table"])]
+t.assertMatch[{
+    d: get .Q.dd[.dbt.db;`daily`open];
+    .dbt.m.renameTab[.dbt.db;`daily;`dailyRenamed];
+    (`daily`dailyRenamed in key .dbt.db; d ~ get .Q.dd[.dbt.db;`dailyRenamed`open])};
+  (01b; 1b); ([name: "splayed table"])]
+t.assertMatch[{
+    .dbt.m.renameTab[.dbt.db;`trade;`tradeRenamed];
+    {`trade`tradeRenamed in key .Q.dd[.dbt.db;x]} each .dbt.dates};
+  3#enlist 01b; ([name: "partitioned table"])]
+
+t.feature`renameTabPartExisting
+t.before[{.dbt.rmrf .dbt.db; .dbt.build[.dbt.db; ([tbls: `trade`quote`daily; start: .dbt.start; end: .dbt.end; mastertype: `splayed])]}]
+
+t.assertTrue[{.dbt.errPrefix[{.dbt.m.renameTab[.dbt.db;`trade;`quote]}; "EEXIST: kdb+ object found at: ", ", " sv 1_' string .dbt.tpaths`quote]}; ([name: "target exists in partitions"])]
+t.assertMatch[{{`trade`quote in key .Q.dd[.dbt.db;x]} each .dbt.dates}; 3#enlist 11b; ([name: "nothing is renamed on error"])]
+
+
+t.feature`copyTab
+t.before[{.dbt.init`flat}]
+
+t.assertError[{.dbt.m.copyTab[.dbt.db;`master;`master]};
+  "ESAME: Target table name must be different from source table name"; ([name: "same name"])]
+t.assertTrue[{.dbt.errPrefix[{.dbt.m.copyTab[.dbt.db;`nonExistingTab;`newTab]}; "ENOTFOUND: kdb+ object not found at: ", ", " sv 1_' string .dbt.tpaths`nonExistingTab]}; ([name: "non-existing table"])]
+t.assertError[{.dbt.m.copyTab[.dbt.db;`master;`exnames]};
+  "EEXIST: kdb+ object exnames found at: ", 1_string .dbt.db; ([name: "target exists"])]
+t.assertTrue[{.dbt.m.copyTab[.dbt.db;`master;`masterCopy]; get[.Q.dd[.dbt.db;`master]] ~ get .Q.dd[.dbt.db;`masterCopy]}; ([name: "flat table"])]
+t.assertTrue[{.dbt.m.copyTab[.dbt.db;`daily;`dailyCopy]; (select from get .Q.dd[.dbt.db;`daily`]) ~ select from get .Q.dd[.dbt.db;`dailyCopy`]}; ([name: "splayed table"])]
+t.assertMatch[{
+    .dbt.m.copyTab[.dbt.db;`trade;`tradeCopy];
+    {(select from get .Q.dd[.dbt.db;x,`trade`]) ~ select from get .Q.dd[.dbt.db;x,`tradeCopy`]} each .dbt.dates};
+  111b; ([name: "partitioned table"])]
+t.assertMatch[{
+    p: .Q.dd[.dbt.db;.dbt.start,`trade`price];
+    (p, 17 2 6) set get p;
+    .dbt.m.copyTab[.dbt.db;`trade;`tradeCompr];
+    q: .Q.dd[.dbt.db;.dbt.start,`tradeCompr`price];
+    (-21!p) ~ -21!q};
+  1b; ([name: "copyTab keeps the compression of copied columns"])]
+t.assertTrue[{
+    .dbt.m.copyTab[.dbt.db;`trade;`tradeBytes];
+    all {read1[.Q.dd[.dbt.db;x,`trade`price]] ~ read1 .Q.dd[.dbt.db;x,`tradeBytes`price]} each .dbt.dates};
+  ([name: "copied column files are identical"])]
+t.assertTrue[{.dbt.noAux .dbt.db}; ([name: "staging area is removed"])]
+t.assertMatch[{
+    lines: .dbt.withLog {.dbt.m.copyTab[.dbt.db;`trade;`tradeCopy2]};
+    last lines where lines like "info Copied *"};
+  "info Copied ", (1_string .Q.dd[.dbt.db; .dbt.end,`trade]), " to ", 1_string .Q.dd[.dbt.db; .dbt.end,`tradeCopy2];
+  ([name: "most recent partition is copied last"])]
+
+
+t.feature`addColFlat
+t.before[{.dbt.init`flat; .dbt.master: get .Q.dd[.dbt.db;`master]}]
+
+t.assertMatch[{
+    .dbt.m.addCol[.dbt.db;`master;`newCol;42];
+    .dbt.m.addCol[.dbt.db;`master;`newSymCol;`mysym];
+    .dbt.m.addCol[.dbt.db;`master;`newStringCol; "string"];
+    get .Q.dd[.dbt.db;`master]};
+  update newCol: 42, newSymCol: `mysym, newStringCol: count[i]#enlist "string" from .dbt.master;
+  ([name: "atom, symbol and string columns"])]
+t.assertError[{.dbt.m.addCol[.dbt.db;`master;`newCol;0]};
+  "EEXIST: Column newCol already exists in master"; ([name: "existing column"])]
+t.assertError[{.dbt.m.addCol[.dbt.db;`master;`newCol]};
+  "EARGS: four or five parameters must be passed to addCol"; ([name: "wrong number of parameters"])]
+
+t.feature`addColSplay
+t.before[{.dbt.init`flat; .dbt.colNames: .dbt.m.listCols[.dbt.db;`daily]}]
+
+t.assertError[{.dbt.m.addCol[.dbt.db;`daily;`open;0N]};
+  "EEXIST: kdb+ object open found at: ", 1_string .Q.dd[.dbt.db;`daily]; ([name: "existing column"])]
+t.assertError[{.dbt.m.addCol[.dbt.db;`daily;`select;0N]};
+  "ENAME: Invalid name: select"; ([name: "invalid column name"])]
+t.assertMatch[{
+    .dbt.m.addCol[.dbt.db;`daily;`newCol;42];
+    .dbt.m.addCol[.dbt.db;`daily;`newSymCol;`mysym];
+    .dbt.m.addCol[.dbt.db;`daily;`newStringCol; "string"];
+    (.dbt.m.listCols[.dbt.db;`daily];
+     distinct get .Q.dd[.dbt.db;`daily`newCol];
+     distinct value get .Q.dd[.dbt.db;`daily`newSymCol];
+     distinct get .Q.dd[.dbt.db;`daily`newStringCol];
+     -21!.Q.dd[.dbt.db;`daily`newCol])};
+  (.dbt.colNames,`newCol`newSymCol`newStringCol; enlist 42; enlist `mysym; enlist "string"; ([]));
+  ([name: "atom, symbol and string columns"])]
+t.assertTrue[{.dbt.m.checkColFiles[.dbt.db;`daily]}; ([name: ".d matches the column files"])]
+t.assertMatch[{
+    .dbt.m.addCol[.dbt.db;`daily;`comprCol;0N; ([compparam: 17 2 6])];
+    -3 sublist value -21!.Q.dd[.dbt.db;`daily`comprCol]};
+  2 17 6i; ([name: "compressed column"])]
+
+t.feature`addColPart
+t.before[{.dbt.init`flat; .dbt.colNames: .dbt.m.listCols[.dbt.db;`trade]}]
+
+t.assertTrue[{.dbt.errPrefix[{.dbt.m.addCol[.dbt.db;`trade;`size;0N]}; "EEXIST: kdb+ object size found at: ", ", " sv 1_' string .dbt.tpaths`trade]}; ([name: "existing column"])]
+t.assertMatch[{
+    .dbt.m.addCol[.dbt.db;`trade;`newCol;0N];
+    {(get x,`.d; distinct get x,`newCol)} each .dbt.tpaths`trade};
+  3#enlist (.dbt.colNames,`newCol; enlist 0N); ([name: "column with null default"])]
+t.assertMatch[{
+    .dbt.m.addCol[.dbt.db;`trade;`newSymCol;`symvalues;([domain:`sym])];
+    {distinct value get x,`newSymCol} each .dbt.tpaths`trade};
+  3#enlist enlist `symvalues; ([name: "symbol column"])]
+t.assertMatch[{
+    lines: .dbt.withLog {.dbt.m.addCol[.dbt.db;`trade;`orderCol;1]};
+    last lines where lines like "info Added column *"};
+  "info Added column orderCol to ", 1_string .Q.dd[.dbt.db; .dbt.end,`trade];
+  ([name: "most recent partition is changed last"])]
+
+t.feature`addColPartFailure
+// The failure is a read-only directory. A process that ignores permissions (root, for example in CI) can write
+// to it anyway, so the assertions only apply if the directory is really read-only.
+t.before[{
+    .dbt.init`flat;
+    .dbt.colNames: .dbt.m.listCols[.dbt.db;`trade];
+    .dbt.chmod["555"; .Q.dd[.dbt.db;.dbt.start,`trade]];
+    probe: .Q.dd[.dbt.db;.dbt.start,`trade`probe];
+    .dbt.enforced: not @[{x set 1; 1b}; probe; {0b}];
+    .dbt.rmrf probe}]
+t.after[{.dbt.chmod["755"; .Q.dd[.dbt.db;.dbt.start,`trade]]}]
+
+t.assertTrue[{$[.dbt.enforced; 10h~type .dbt.err {.dbt.m.addCol[.dbt.db;`trade;`newCol;0N]}; 1b]}; ([name: "write failure in an earlier partition signals an error"])]
+t.assertMatch[{$[.dbt.enforced; get .Q.dd[.dbt.db;.dbt.end,`trade`.d]; .dbt.colNames]}; .dbt.colNames; ([name: "most recent partition is unchanged"])]
+
+
+t.feature`delColFlat
+t.before[{.dbt.init`flat}]
+
+t.assertError[{.dbt.m.delCol[.dbt.db;`master;`nonExistingCol]};
+  "ENOTFOUND: Column nonExistingCol does not exist in master"; ([name: "non-existing column"])]
+t.assertMatch[{
+    c: cols get .Q.dd[.dbt.db;`master];
+    .dbt.m.delCol[.dbt.db;`master;`cusip];
+    c except cols get .Q.dd[.dbt.db;`master]};
+  enlist `cusip; ([name: "delete column"])]
+
+t.feature`delColSplay
+t.before[{.dbt.init`splayed}]
+
+t.assertError[{.dbt.m.delCol[.dbt.db;`daily;`nonExistingCol]};
+  "ENOTFOUND: kdb+ object nonExistingCol not found at: ", 1_string .Q.dd[.dbt.db;`daily]; ([name: "non-existing column"])]
+t.assertMatch[{
+    c: get .Q.dd[.dbt.db;`daily`.d];
+    .dbt.m.delCol[.dbt.db;`daily;`open];
+    (asc key[.Q.dd[.dbt.db;`daily]] except `.d; get .Q.dd[.dbt.db;`daily`.d]) ~ (asc c except `open; c except `open)};
+  1b; ([name: "delete column"])]
+t.assertMatch[{
+    c: get .Q.dd[.dbt.db;`master`.d];
+    .dbt.m.delCol[.dbt.db;`master;`description];
+    (asc key[.Q.dd[.dbt.db;`master]] except `.d; get .Q.dd[.dbt.db;`master`.d]) ~ (asc c except `description; c except `description)};
+  1b; ([name: "delete nested column with its # file"])]
+
+t.feature`delColPart
+t.before[{.dbt.init`flat}]
+
+t.assertTrue[{.dbt.errPrefix[{.dbt.m.delCol[.dbt.db;`trade;`nonExistingCol]}; "ENOTFOUND: kdb+ object nonExistingCol not found at: ", ", " sv 1_' string .dbt.tpaths`trade]}; ([name: "non-existing column"])]
+t.assertMatch[{
+    .dbt.m.delCol[.dbt.db;`trade;`size];
+    {(`size in key x; `size in get x,`.d)} each .dbt.tpaths`trade};
+  3#enlist 00b; ([name: "delete column"])]
+t.assertMatch[{
+    lines: .dbt.withLog {.dbt.m.delCol[.dbt.db;`trade;`price]};
+    lines: lines where lines like "info *";
+    (first lines where lines like "info Removed price from *";
+     max[where lines like "info Removed price from *"] < first where lines like "info Deleted column files *")};
+  ("info Removed price from ", 1_string .Q.dd[.dbt.db; .dbt.end,`trade`.d]; 1b);
+  ([name: "most recent .d is changed first, files are deleted after all .d files"])]
+
+
+t.feature`renameColFlat
+t.before[{.dbt.init`flat}]
+
+t.assertError[{.dbt.m.renameCol[.dbt.db;`master;`description;`description]};
+  "ESAME: New column name must be different from old column name"; ([name: "same name"])]
+t.assertError[{.dbt.m.renameCol[.dbt.db;`master;`nonExistingCol;`nonExistingColCopy]};
+  "ENOTFOUND: Column nonExistingCol does not exist in master"; ([name: "non-existing column"])]
+t.assertError[{.dbt.m.renameCol[.dbt.db;`master;`cusip;`ex]};
+  "EEXIST: Column ex exists in master"; ([name: "target exists"])]
+t.assertMatch[{
+    m: get .Q.dd[.dbt.db;`master];
+    .dbt.m.renameCol[.dbt.db;`master;`cusip;`cusipNew];
+    get[.Q.dd[.dbt.db;`master]] ~ (enlist[`cusip]!enlist `cusipNew) xcol m};
+  1b; ([name: "rename column"])]
+
+t.feature`renameColSplay
+t.before[{.dbt.init`splayed}]
+
+t.assertError[{.dbt.m.renameCol[.dbt.db;`daily;`nonExistingCol;`nonExistingColCopy]};
+  "ENOTFOUND: kdb+ object nonExistingCol not found at: ", 1_string .Q.dd[.dbt.db;`daily]; ([name: "non-existing column"])]
+t.assertError[{.dbt.m.renameCol[.dbt.db;`daily;`open;`close]};
+  "EEXIST: Column close exists in ", 1_string .Q.dd[.dbt.db;`daily]; ([name: "target exists"])]
+t.assertMatch[{
+    c: get .Q.dd[.dbt.db;`daily`.d];
+    d: get .Q.dd[.dbt.db;`daily`open];
+    .dbt.m.renameCol[.dbt.db;`daily;`open;`openNew];
+    (get[.Q.dd[.dbt.db;`daily`.d]] ~ @[c;c?`open;:;`openNew]; d ~ get .Q.dd[.dbt.db;`daily`openNew]; `open in key .Q.dd[.dbt.db;`daily])};
+  110b; ([name: "rename column"])]
+t.assertMatch[{
+    c: get .Q.dd[.dbt.db;`master`.d];
+    d: get .Q.dd[.dbt.db;`master`description];
+    .dbt.m.renameCol[.dbt.db;`master;`description;`descr];
+    (get[.Q.dd[.dbt.db;`master`.d]] ~ @[c;c?`description;:;`descr];
+     d ~ get .Q.dd[.dbt.db;`master`descr];
+     any key[.Q.dd[.dbt.db;`master]] like "description*")};
+  110b; ([name: "rename nested column with its # file"])]
+t.assertTrue[{.dbt.m.checkColFiles[.dbt.db;`master]}; ([name: ".d matches the column files"])]
+
+t.feature`renameColPart
+t.before[{.dbt.init`flat}]
+
+t.assertTrue[{.dbt.errPrefix[{.dbt.m.renameCol[.dbt.db;`trade;`nonExistingCol;`nonExistingColCopy]}; "ENOTFOUND: kdb+ object nonExistingCol not found at: ", ", " sv 1_' string .dbt.tpaths`trade]}; ([name: "non-existing column"])]
+t.assertError[{.dbt.m.renameCol[.dbt.db;`trade;`size;`price]};
+  "EEXIST: Column price exists in ", 1_string .Q.dd[.dbt.db;.dbt.start,`trade]; ([name: "target exists"])]
+t.assertMatch[{
+    d: {get x,`size} each .dbt.tpaths`trade;
+    .dbt.m.renameCol[.dbt.db;`trade;`size;`sizeNew];
+    (d ~ {get x,`sizeNew} each .dbt.tpaths`trade;
+     {(`size in key x; `size in get x,`.d; `sizeNew in get x,`.d)} each .dbt.tpaths`trade)};
+  (1b; 3#enlist 001b); ([name: "rename column"])]
+t.assertMatch[{
+    p: .Q.dd[.dbt.db;.dbt.start,`trade`price];
+    (p, 17 2 6) set get p;
+    .dbt.m.renameCol[.dbt.db;`trade;`price;`priceNew];
+    -3 sublist value -21!.Q.dd[.dbt.db;.dbt.start,`trade`priceNew]};
+  2 17 6i; ([name: "compression is kept"])]
+
+
+t.feature`copyColFlat
+t.before[{.dbt.init`flat}]
+
+t.assertError[{.dbt.m.copyCol[.dbt.db;`master;`description;`description]};
+  "ESAME: Source and destination column names must be different"; ([name: "same name"])]
+t.assertError[{.dbt.m.copyCol[.dbt.db;`master;`nonExistingCol;`nonExistingColCopy]};
+  "ENOTFOUND: Column nonExistingCol does not exist in master"; ([name: "non-existing column"])]
+t.assertError[{.dbt.m.copyCol[.dbt.db;`master;`cusip;`ex]};
+  "EEXIST: Column ex exists in master"; ([name: "target exists"])]
+t.assertMatch[{
+    c: cols get .Q.dd[.dbt.db;`master];
+    .dbt.m.copyCol[.dbt.db;`master;`cusip;`cusipCopy];
+    m: get .Q.dd[.dbt.db;`master];
+    (cols[m] ~ c,`cusipCopy; m[`cusip] ~ m`cusipCopy)};
+  11b; ([name: "copy column"])]
+
+t.feature`copyColSplay
+t.before[{.dbt.init`splayed}]
+
+t.assertError[{.dbt.m.copyCol[.dbt.db;`daily;`nonExistingCol;`nonExistingColCopy]};
+  "ENOTFOUND: kdb+ object nonExistingCol not found at: ", 1_string .Q.dd[.dbt.db;`daily]; ([name: "non-existing column"])]
+t.assertError[{.dbt.m.copyCol[.dbt.db;`daily;`open;`close]};
+  "EEXIST: Column close exists in ", 1_string .Q.dd[.dbt.db;`daily]; ([name: "target exists"])]
+t.assertMatch[{
+    c: get .Q.dd[.dbt.db;`daily`.d];
+    .dbt.m.copyCol[.dbt.db;`daily;`open;`openCopy];
+    (get[.Q.dd[.dbt.db;`daily`.d]] ~ c,`openCopy; get[.Q.dd[.dbt.db;`daily`open]] ~ get .Q.dd[.dbt.db;`daily`openCopy])};
+  11b; ([name: "copy column"])]
+t.assertMatch[{
+    c: get .Q.dd[.dbt.db;`master`.d];
+    .dbt.m.copyCol[.dbt.db;`master;`description;`descriptionCopy];
+    (get[.Q.dd[.dbt.db;`master`.d]] ~ c,`descriptionCopy;
+     get[.Q.dd[.dbt.db;`master`description]] ~ get .Q.dd[.dbt.db;`master`descriptionCopy];
+     all (`description`descriptionCopy,`$"descriptionCopy#") in key .Q.dd[.dbt.db;`master])};
+  111b; ([name: "copy nested column with its # file"])]
+t.assertTrue[{.dbt.m.checkColFiles[.dbt.db;`master]}; ([name: ".d matches the column files"])]
+
+t.feature`copyColPart
+t.before[{.dbt.init`flat}]
+
+t.assertTrue[{.dbt.errPrefix[{.dbt.m.copyCol[.dbt.db;`trade;`nonExistingCol;`nonExistingColCopy]}; "ENOTFOUND: kdb+ object nonExistingCol not found at: ", ", " sv 1_' string .dbt.tpaths`trade]}; ([name: "non-existing column"])]
+t.assertError[{.dbt.m.copyCol[.dbt.db;`trade;`size;`price]};
+  "EEXIST: Column price exists in ", 1_string .Q.dd[.dbt.db;.dbt.start,`trade]; ([name: "target exists"])]
+t.assertMatch[{
+    .dbt.m.copyCol[.dbt.db;`trade;`size;`sizeCopy];
+    {(last get x,`.d; get[x,`size] ~ get x,`sizeCopy)} each .dbt.tpaths`trade};
+  3#enlist (`sizeCopy; 1b); ([name: "copy column"])]
+t.assertMatch[{
+    lines: .dbt.withLog {.dbt.m.copyCol[.dbt.db;`trade;`size;`sizeCopy2]};
+    last lines where lines like "info Copied column *"};
+  "info Copied column size to sizeCopy2 in ", 1_string .Q.dd[.dbt.db; .dbt.end,`trade];
+  ([name: "most recent partition is changed last"])]
+
+
+t.feature`reorderColsFlat
+t.before[{.dbt.init`flat; .dbt.colNames: cols get .Q.dd[.dbt.db;`master]}]
+
+t.assertError[{.dbt.m.reorderCols[.dbt.db;`master;`unknownCol]}; "ENOTFOUND: Unknown column(s): unknownCol"; ([name: "unknown column"])]
+t.assertError[{.dbt.m.reorderCols[.dbt.db;`master;.dbt.colNames]}; "ESAME: New column order is the same as current order"; ([name: "same order"])]
+t.assertMatch[{.dbt.m.reorderCols[.dbt.db;`master;reverse .dbt.colNames]; cols get .Q.dd[.dbt.db;`master]}; reverse .dbt.colNames; ([name: "all columns"])]
+t.assertMatch[{.dbt.m.reorderCols[.dbt.db;`master;-3#.dbt.colNames]; cols get .Q.dd[.dbt.db;`master]}; (-3#.dbt.colNames),3_reverse .dbt.colNames; ([name: "some columns"])]
+
+t.feature`reorderColsSplay
+t.before[{.dbt.init`splayed; .dbt.colNames: get .Q.dd[.dbt.db;`daily`.d]}]
+
+t.assertError[{.dbt.m.reorderCols[.dbt.db;`daily;`unknownCol]}; "ENOTFOUND: Unknown column(s): unknownCol"; ([name: "unknown column"])]
+t.assertMatch[{.dbt.m.reorderCols[.dbt.db;`daily;reverse .dbt.colNames]; get .Q.dd[.dbt.db;`daily`.d]}; reverse .dbt.colNames; ([name: "all columns"])]
+t.assertMatch[{.dbt.m.reorderCols[.dbt.db;`daily;last .dbt.colNames]; get .Q.dd[.dbt.db;`daily`.d]}; (last .dbt.colNames),1_reverse .dbt.colNames; ([name: "single column as symbol atom"])]
+
+t.feature`reorderColsPart
+t.before[{.dbt.init`splayed; .dbt.colNames: get .Q.dd[.dbt.db;.dbt.start,`trade`.d]}]
+
+t.assertError[{.dbt.m.reorderCols[.dbt.db;`trade;`unknownCol]}; "ENOTFOUND: Unknown column(s): unknownCol"; ([name: "unknown column"])]
+t.assertMatch[{.dbt.m.reorderCols[.dbt.db;`trade;reverse .dbt.colNames]; {get x,`.d} each .dbt.tpaths`trade}; 3#enlist reverse .dbt.colNames; ([name: "all columns"])]
+t.assertMatch[{.dbt.m.reorderCols[.dbt.db;`trade;-2#.dbt.colNames]; {get x,`.d} each .dbt.tpaths`trade}; 3#enlist (-2#.dbt.colNames),2_reverse .dbt.colNames; ([name: "some columns"])]
+t.assertTrue[{.dbt.m.checkDotDEquality[.dbt.db;`trade]}; ([name: ".d files are equal"])]
+
+
+t.feature`fnColFlat
+t.before[{.dbt.init`flat; .dbt.master: get .Q.dd[.dbt.db;`master]}]
+
+t.assertError[{.dbt.m.fnCol[.dbt.db;`master;`nonExistingCol;10*]}; "ENOTFOUND: Column nonExistingCol does not exist in master"; ([name: "non-existing column"])]
+t.assertMatch[{
+    .dbt.m.fnCol[.dbt.db;`master;`issueprice;10*];
+    .dbt.m.fnCol[.dbt.db;`master;`description;upper];
+    get .Q.dd[.dbt.db;`master]};
+  update issueprice: 10*issueprice, description: upper description from .dbt.master; ([name: "numeric and nested columns"])]
+
+t.feature`fnColSplay
+t.before[{.dbt.init`flat}]
+
+t.assertError[{.dbt.m.fnCol[.dbt.db;`daily;`nonExistingCol;10*]};
+  "ENOTFOUND: kdb+ object nonExistingCol not found at: ", 1_string .Q.dd[.dbt.db;`daily]; ([name: "non-existing column"])]
+t.assertTrue[{o: get .Q.dd[.dbt.db;`daily`open]; .dbt.m.fnCol[.dbt.db;`daily;`open;10*]; (10*o) ~ get .Q.dd[.dbt.db;`daily`open]}; ([name: "apply function"])]
+t.assertMatch[{
+    p: .Q.dd[.dbt.db;`daily`close];
+    (p, 17 2 6) set get p;
+    .dbt.m.fnCol[.dbt.db;`daily;`close;2*];
+    -3 sublist value -21!p};
+  2 17 6i; ([name: "compression is kept"])]
+
+t.feature`fnColPart
+t.before[{.dbt.init`flat; .dbt.size: {get x,`size} each .dbt.tpaths`trade}]
+
+t.assertTrue[{.dbt.errPrefix[{.dbt.m.fnCol[.dbt.db;`trade;`nonExistingCol;10*]}; "ENOTFOUND: kdb+ object nonExistingCol not found at: ", ", " sv 1_' string .dbt.tpaths`trade]}; ([name: "non-existing column"])]
+t.assertMatch[{.dbt.m.fnCol[.dbt.db;`trade;`size;10*]; {get x,`size} each .dbt.tpaths`trade}; 10*.dbt.size; ([name: "all partitions"])]
+t.assertMatch[{.dbt.m.fnCol[.dbt.db;`trade;`size;neg;.dbt.start]; {get x,`size} each .dbt.tpaths`trade}; (-1 1 1)*10*.dbt.size; ([name: "single date"])]
+t.assertMatch[{.dbt.m.fnCol[.dbt.db;`trade;`size;neg;.dbt.start,.dbt.end]; {get x,`size} each .dbt.tpaths`trade}; (1 1 -1)*10*.dbt.size; ([name: "list of dates"])]
+
+
+t.feature`castColFlat
+t.before[{.dbt.init`flat; .dbt.master: get .Q.dd[.dbt.db;`master]}]
+
+t.assertError[{.dbt.m.castCol[.dbt.db;`master;`nonExistingCol;"f"]}; "ENOTFOUND: Column nonExistingCol does not exist in master"; ([name: "non-existing column"])]
+t.assertMatch[{.dbt.m.castCol[.dbt.db;`master;`issueprice;"e"]; get[.Q.dd[.dbt.db;`master]]`issueprice}; "e"$.dbt.master`issueprice; ([name: "cast to real"])]
+t.assertMatch[{.dbt.m.castCol[.dbt.db;`master;`cusip;"string"]; get[.Q.dd[.dbt.db;`master]]`cusip}; string .dbt.master`cusip; ([name: "cast to string"])]
+
+t.feature`castColSplay
+t.before[{.dbt.init`flat}]
+
+t.assertError[{.dbt.m.castCol[.dbt.db;`daily;`nonExistingCol;"f"]};
+  "ENOTFOUND: kdb+ object nonExistingCol not found at: ", 1_string .Q.dd[.dbt.db;`daily]; ([name: "non-existing column"])]
+t.assertTrue[{o: get .Q.dd[.dbt.db;`daily`open]; .dbt.m.castCol[.dbt.db;`daily;`open;"e"]; ("e"$o) ~ get .Q.dd[.dbt.db;`daily`open]}; ([name: "cast to real"])]
+t.assertTrue[{o: get .Q.dd[.dbt.db;`daily`close]; .dbt.m.castCol[.dbt.db;`daily;`close;`real]; ("e"$o) ~ get .Q.dd[.dbt.db;`daily`close]}; ([name: "cast with type name"])]
+
+t.feature`castColPart
+t.before[{.dbt.init`flat; .dbt.size: {get x,`size} each .dbt.tpaths`trade}]
+
+t.assertTrue[{.dbt.errPrefix[{.dbt.m.castCol[.dbt.db;`trade;`nonExistingCol;"f"]}; "ENOTFOUND: kdb+ object nonExistingCol not found at: ", ", " sv 1_' string .dbt.tpaths`trade]}; ([name: "non-existing column"])]
+t.assertMatch[{.dbt.m.castCol[.dbt.db;`trade;`size;"e";.dbt.start,.dbt.end]; {type get x,`size} each .dbt.tpaths`trade}; 8 7 8h; ([name: "list of dates"])]
+t.assertMatch[{.dbt.m.castCol[.dbt.db;`trade;`size;"e"]; {get x,`size} each .dbt.tpaths`trade}; "e"$.dbt.size; ([name: "all partitions"])]
+
+
+t.feature`attrFlat
+t.before[{.dbt.init`flat}]
+
+t.assertError[{.dbt.m.setAttr[.dbt.db;`master;`nonExistingCol;`s]}; "ENOTFOUND: Column nonExistingCol does not exist in master"; ([name: "non-existing column"])]
+t.assertMatch[{.dbt.m.setAttr[.dbt.db;`master;`cusip;`g]; attr get[.Q.dd[.dbt.db;`master]]`cusip}; `g; ([name: "set attribute"])]
+t.assertMatch[{.dbt.m.rmAttr[.dbt.db;`master;`cusip]; attr get[.Q.dd[.dbt.db;`master]]`cusip}; `; ([name: "remove attribute"])]
+
+t.feature`attrSplay
+t.before[{.dbt.init`flat}]
+
+t.assertError[{.dbt.m.setAttr[.dbt.db;`daily;`nonExistingCol;`s]};
+  "ENOTFOUND: kdb+ object nonExistingCol not found at: ", 1_string .Q.dd[.dbt.db;`daily]; ([name: "non-existing column"])]
+t.assertMatch[{.dbt.m.setAttr[.dbt.db;`daily;`open;`g]; attr get .Q.dd[.dbt.db;`daily`open]}; `g; ([name: "set attribute"])]
+t.assertMatch[{.dbt.m.rmAttr[.dbt.db;`daily;`open]; attr get .Q.dd[.dbt.db;`daily`open]}; `; ([name: "remove attribute"])]
+t.assertError[{.dbt.m.rmAttr[.dbt.db;`daily]}; "EARGS: three or four parameters must be passed to rmAttr"; ([name: "wrong number of parameters"])]
+
+t.feature`attrPart
+t.before[{.dbt.init`flat}]
+
+t.assertTrue[{.dbt.errPrefix[{.dbt.m.setAttr[.dbt.db;`trade;`nonExistingCol;`s]}; "ENOTFOUND: kdb+ object nonExistingCol not found at: ", ", " sv 1_' string .dbt.tpaths`trade]}; ([name: "non-existing column"])]
+t.assertMatch[{.dbt.m.setAttr[.dbt.db;`trade;`size;`g]; {attr get x,`size} each .dbt.tpaths`trade}; `g`g`g; ([name: "set attribute"])]
+t.assertMatch[{.dbt.m.rmAttr[.dbt.db;`trade;`size;.dbt.start,.dbt.end]; {attr get x,`size} each .dbt.tpaths`trade}; ``g`; ([name: "remove attribute for a list of dates"])]
+t.assertMatch[{.dbt.m.rmAttr[.dbt.db;`trade;`size]; {attr get x,`size} each .dbt.tpaths`trade}; ```; ([name: "remove attribute"])]
+t.assertMatch[{.dbt.m.setAttr[.dbt.db;`trade;`size;`g;.dbt.end]; {attr get x,`size} each .dbt.tpaths`trade}; ```g; ([name: "set attribute for a single date"])]
+t.assertMatch[{.dbt.m.setAttr[.dbt.db;`trade;`size;`g;.dbt.start,.dbt.end]; {attr get x,`size} each .dbt.tpaths`trade}; `g``g; ([name: "set attribute for a list of dates"])]
+
+
+t.feature`addMissingCols
+t.before[{
+    .dbt.init`flat;
+    .dbt.colNames: get .Q.dd[.dbt.db;.dbt.start,`trade`.d];
+    .dbt.good: hsym `$(1_string .Q.dd[.dbt.db;.dbt.start,`trade]),"Copy";
+    .dbt.copy[.Q.dd[.dbt.db;.dbt.start,`trade]; .dbt.good];
+    (.Q.dd[.dbt.good;`price], 17 2 5) set get .Q.dd[.dbt.good;`price]}]
+
+t.assertError[{.dbt.m.addMissingCols[.dbt.db;`daily;.dbt.good]}; "ETABLETYPE: addMissingCols is only applicable to partitioned tables"; ([name: "not a partitioned table"])]
+t.assertMatch[{
+    .dbt.m.delCol[.dbt.db;`trade;`size];
+    .dbt.m.addMissingCols[.dbt.db;`trade;.dbt.good];
+    .dbt.m.listCols[.dbt.db;`trade]};
+  .dbt.colNames; ([name: "single missing column"])]
+t.assertMatch[{
+    .dbt.m.delCol[.dbt.db;`trade;] each `size`price`stop;
+    .dbt.m.addMissingCols[.dbt.db;`trade;.dbt.good];
+    {get x,`.d} each .dbt.tpaths`trade};
+  3#enlist .dbt.colNames; ([name: "multiple missing columns"])]
+t.assertMatch[{{distinct get x,`size} each .dbt.tpaths`trade}; 3#enlist enlist 0N; ([name: "missing column is filled with typed nulls"])]
+t.assertMatch[{{-3 sublist value -21!.Q.dd[x;`price]} each .dbt.tpaths`trade}; 3#enlist 2 17 5i; ([name: "compression of the good column is used"])]
+t.assertTrue[{all .dbt.m.checkColFiles[.dbt.db;`trade]}; ([name: ".d matches the column files"])]
+t.assertMatch[{
+    .Q.dd[.dbt.good;`.d] set get[.Q.dd[.dbt.good;`.d]],`note;
+    .Q.dd[.dbt.good;`note] set count[get .Q.dd[.dbt.good;`size]]#enlist "abc";
+    .dbt.m.addMissingCols[.dbt.db;`trade;.dbt.good];
+    {distinct get x,`note} each .dbt.tpaths`trade};
+  3#enlist enlist ""; ([name: "missing nested column is filled with empty items"])]
+
+
+t.feature`returnValues
+t.before[{.dbt.init`flat}]
+
+t.assertMatch[{.dbt.m.addTab[.dbt.db; `quote; ([] ap: 1 2f); `partitioned]}; .dbt.tpaths`quote; ([name: "addTab returns the new table directories"])]
+t.assertMatch[{.dbt.m.addTab[.dbt.db; `ref; ([] a: 1 2); `flat]}; enlist .Q.dd[.dbt.db;`ref]; ([name: "addTab returns the flat table file"])]
+t.assertMatch[{.dbt.m.addCol[.dbt.db; `trade; `newCol; 0]}; .dbt.tpaths`trade; ([name: "addCol returns the table directories"])]
+t.assertMatch[{.dbt.m.addCol[.dbt.db; `master; `newCol; 0]}; enlist .Q.dd[.dbt.db;`master]; ([name: "addCol on a flat table returns the file"])]
+t.assertMatch[{.dbt.m.renameCol[.dbt.db; `trade; `newCol; `newCol2]}; .dbt.tpaths`trade; ([name: "renameCol returns the table directories"])]
+t.assertMatch[{.dbt.m.copyCol[.dbt.db; `daily; `open; `open2]}; enlist .Q.dd[.dbt.db;`daily]; ([name: "copyCol on a splayed table returns its directory"])]
+t.assertMatch[{.dbt.m.delCol[.dbt.db; `trade; `newCol2]}; .dbt.tpaths`trade; ([name: "delCol returns the table directories"])]
+t.assertMatch[{.dbt.m.reorderCols[.dbt.db; `trade; `price]}; .dbt.tpaths`trade; ([name: "reorderCols returns the table directories"])]
+t.assertMatch[{.dbt.m.setAttr[.dbt.db; `trade; `size; `g; .dbt.end]}; enlist .dbt.tpaths[`trade] 2; ([name: "setAttr for one date returns one directory"])]
+t.assertMatch[{.dbt.m.setAttr[.dbt.db; `trade; `size; `g]}; 2#.dbt.tpaths`trade; ([name: "setAttr leaves out partitions that already have the attribute"])]
+t.assertMatch[{.dbt.m.setAttr[.dbt.db; `trade; `size; `g]}; `symbol$(); ([name: "setAttr returns an empty list if nothing changed"])]
+t.assertMatch[{.dbt.m.renameTab[.dbt.db; `quote; `quote2]}; .dbt.tpaths`quote2; ([name: "renameTab returns the new table directories"])]
+t.assertMatch[{.dbt.m.copyTab[.dbt.db; `daily; `daily2]}; enlist .Q.dd[.dbt.db;`daily2]; ([name: "copyTab returns the copy"])]
+t.assertMatch[{.dbt.m.delTab[.dbt.db; `quote2]}; .dbt.tpaths`quote2; ([name: "delTab returns the deleted table directories"])]
+t.assertMatch[{
+    g: hsym `$(1_string .Q.dd[.dbt.db;.dbt.start,`trade]),"Copy";
+    .dbt.copy[.Q.dd[.dbt.db;.dbt.start,`trade]; g];
+    .dbt.rmrf .Q.dd[.dbt.db;.dbt.end,`trade`price];
+    .Q.dd[.dbt.db;.dbt.end,`trade`.d] set get[.Q.dd[.dbt.db;.dbt.end,`trade`.d]] except `price;
+    .dbt.m.addMissingCols[.dbt.db; `trade; g]};
+  enlist .Q.dd[.dbt.db;.dbt.end,`trade]; ([name: "addMissingCols returns only the directories it changed"])]
+t.assertTrue[{
+    lines: .dbt.withLog {.dbt.m.addCol[.dbt.db;`trade;`c3;0]};
+    last[lines] like "info addCol completed in *, changed 3 table(s)"};
+  ([name: "number of changed tables is logged"])]
+
+
+// Segmented database: par.txt lists two segments, the most recent partition is in the first segment.
+t.feature`segmented
+t.before[{
+    .dbt.rmrf .dbt.db;
+    .dbt.segs: hsym `$(1_string .dbt.db),/:("_seg1";"_seg2");
+    .dbt.rmrf each .dbt.segs;
+    .dbt.spaths: .Q.dd'[.dbt.segs 0 1 0; (2026.01.01 2026.01.02 2026.01.03),\:`t];
+    {.Q.dd[x;`] set ([] a: 1 2 3; b: 4 5 6f)} each .dbt.spaths;
+    .dbt.os.mkdir .dbt.db;
+    .Q.dd[.dbt.db;`par.txt] 0: 1_' string .dbt.segs}]
+t.after[{.dbt.rmrf each .dbt.segs}]
+
+t.assertMatch[{
+    lines: .dbt.withLog {.dbt.m.addCol[.dbt.db;`t;`c;0]};
+    ({get x,`.d} each .dbt.spaths; last lines where lines like "info Added column *")};
+  (3#enlist `a`b`c; "info Added column c to ", 1_string last .dbt.spaths);
+  ([name: "addCol changes the most recent partition last"])]
+t.assertMatch[{
+    .dbt.m.renameCol[.dbt.db;`t;`c;`d];
+    {get x,`.d} each .dbt.spaths};
+  3#enlist `a`b`d; ([name: "renameCol across segments"])]
+t.assertMatch[{.dbt.m.addCol[.dbt.db;`t;`e;0]}; .dbt.spaths; ([name: "result is in partition order across segments"])]
+t.assertMatch[{
+    .dbt.m.copyTab[.dbt.db;`t;`u];
+    ({`u in key first ` vs x} each .dbt.spaths; .dbt.noAux each .dbt.segs)};
+  (111b; 11b); ([name: "copyTab across segments removes the staging areas"])]
+t.assertMatch[{
+    lines: .dbt.withLog {.dbt.m.delTab[.dbt.db;`u]};
+    ({`u in key first ` vs x} each .dbt.spaths; .dbt.noAux each .dbt.segs; first lines where lines like "info Removed table *")};
+  (000b; 11b; "info Removed table ", 1_string .Q.dd[first ` vs last .dbt.spaths;`u]);
+  ([name: "delTab across segments removes the most recent partition first"])]
+
+
+// Integer partitions are ordered numerically: 10 is the most recent.
+t.feature`intPartitions
+t.before[{
+    .dbt.rmrf .dbt.db;
+    {.Q.dd[.dbt.db;x,`t`] set ([] a: 1 2)} each `1`2`10}]
+
+t.assertMatch[{
+    lines: .dbt.withLog {.dbt.m.addCol[.dbt.db;`t;`c;0]};
+    last lines where lines like "info Added column *"};
+  "info Added column c to ", 1_string .Q.dd[.dbt.db;`10`t];
+  ([name: "most recent integer partition is changed last"])]
+
+
+// addTab does not overwrite an existing flat table.
+t.feature`addTabFlatExists
+t.before[{
+    .dbt.rmrf .dbt.db;
+    .Q.dd[.dbt.db;`t] set ([] a: 1 2)}]
+
+t.assertTrue[{.dbt.errStarts[{.dbt.m.addTab[.dbt.db;`t;([] a: 3 4 5);`flat]}; "EEXIST: "]}; ([name: "addTab fails if the flat table exists"])]
+t.assertMatch[{get .Q.dd[.dbt.db;`t]}; ([] a: 1 2); ([name: "the existing flat table is unchanged"])]
+
+
+// fnCol and castCol check the shape of the result before writing it.
+t.feature`fnColShape
+t.before[{
+    .dbt.rmrf .dbt.db;
+    .Q.dd[.dbt.db;`flat] set ([] a: 1 2; b: 3 4);
+    .Q.dd[.dbt.db;`s`] set ([] a: 1 2; b: 3 4);
+    {.Q.dd[.dbt.db;x,`p`] set ([] a: 1 2; b: 3 4)} each `2026.01.01`2026.01.02}]
+
+t.assertTrue[{.dbt.errStarts[{.dbt.m.fnCol[.dbt.db;`s;`a;1#]}; "ELENGTH: "]}; ([name: "fnCol fails if the result has a different count (splayed)"])]
+t.assertMatch[{(get .Q.dd[.dbt.db;`s`a]; count select from get .Q.dd[.dbt.db;`s`])}; (1 2; 2); ([name: "the splayed column is unchanged"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.fnCol[.dbt.db;`s;`a;first]}; "ELENGTH: "]}; ([name: "fnCol fails if the result is an atom"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.fnCol[.dbt.db;`flat;`a;1#]}; "ELENGTH: "]}; ([name: "fnCol fails if the result has a different count (flat)"])]
+t.assertMatch[{get .Q.dd[.dbt.db;`flat]}; ([] a: 1 2; b: 3 4); ([name: "the flat table is unchanged"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.fnCol[.dbt.db;`p;`a;1#]}; "ELENGTH: "]}; ([name: "fnCol fails if the result has a different count (partitioned)"])]
+t.assertMatch[{get each .Q.dd[.dbt.db;] each (`2026.01.01`p`a;`2026.01.02`p`a)}; (1 2;1 2); ([name: "the partitioned columns are unchanged"])]
+t.assertMatch[{.dbt.m.fnCol[.dbt.db;`s;`a;reverse]; get .Q.dd[.dbt.db;`s`a]}; 2 1; ([name: "fnCol accepts a result of the same count"])]
+
+
+// par.txt entries that are not absolute are relative to the database root, not to the working directory.
+t.feature`segmentedRelative
+t.before[{
+    .dbt.rmrf .dbt.db;
+    .dbt.segs: hsym `$(1_string .dbt.db),/:("_seg1";"_seg2");
+    .dbt.rmrf each .dbt.segs;
+    .dbt.spaths: .Q.dd'[.dbt.segs 0 1; 2026.01.01 2026.01.02,\:`t];
+    {.Q.dd[x;`] set ([] a: 1 2 3)} each .dbt.spaths;
+    .dbt.os.mkdir .dbt.db;
+    .Q.dd[.dbt.db;`par.txt] 0: {"../",string last ` vs x} each .dbt.segs}]
+t.after[{.dbt.rmrf each .dbt.segs}]
+
+t.assertTrue[{.dbt.m.checkTabExistence[.dbt.db;`t]}; ([name: "relative par.txt entries are found from any working directory"])]
+t.assertMatch[{count .dbt.m.addCol[.dbt.db;`t;`c;0]}; 2; ([name: "relative par.txt entries are changed"])]
+t.assertMatch[{get each .Q.dd[;`.d] each .dbt.spaths}; 2#enlist `a`c; ([name: "both segments have the new column"])]
+
+
+// A database without partitions is an error, not an empty result.
+t.feature`noPartitions
+t.before[{.dbt.rmrf .dbt.db; .dbt.os.mkdir .dbt.db}]
+
+t.assertTrue[{.dbt.errStarts[{.dbt.m.checkTabExistence[.dbt.db;`t]}; "ENOTFOUND: "]}; ([name: "checkTabExistence fails if no partition is found"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.addCol[.dbt.db;`t;`c;0]}; "ENOTFOUND: "]}; ([name: "addCol fails if no partition is found"])]
+
+
+// delCol does not remove the only column of a table.
+t.feature`delColLast
+t.before[{
+    .dbt.rmrf .dbt.db;
+    .Q.dd[.dbt.db;`flat] set ([] a: 1 2);
+    .Q.dd[.dbt.db;`s`] set ([] a: 1 2);
+    .Q.dd[.dbt.db;`2026.01.01`p`] set ([] a: 1 2);
+    .Q.dd[.dbt.db;`2026.01.02`p`] set ([] a: 1 2; b: 3 4)}]
+
+t.assertTrue[{.dbt.errStarts[{.dbt.m.delCol[.dbt.db;`flat;`a]}; "ELASTCOL: "]}; ([name: "delCol fails on the only column of a flat table"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.delCol[.dbt.db;`s;`a]}; "ELASTCOL: "]}; ([name: "delCol fails on the only column of a splayed table"])]
+t.assertMatch[{(get .Q.dd[.dbt.db;`s`.d]; get .Q.dd[.dbt.db;`s`a])}; (enlist `a; 1 2); ([name: "the splayed table is unchanged"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.delCol[.dbt.db;`p;`a]}; "ELASTCOL: "]}; ([name: "delCol fails if any partition would be left without columns"])]
+t.assertMatch[{get each .Q.dd[.dbt.db;] each (`2026.01.01`p`.d;`2026.01.02`p`.d)}; (enlist `a; `a`b); ([name: "no partition is changed"])]
+
+
+// listCols uses the same partition discovery as the mutators.
+t.feature`listColsDiscovery
+t.before[{
+    .dbt.rmrf .dbt.db;
+    {.Q.dd[.dbt.db;x,`t`] set ([] a: 1 2; b: 3 4)} each `2`3;
+    .Q.dd[.dbt.db;`10`t`] set ([] a: 1 2; c: 3 4)}]
+
+t.assertMatch[{.dbt.m.listCols[.dbt.db;`t]}; `a`c; ([name: "listCols reads the most recent integer partition"])]
+
+
+// A date selector is for partitioned tables only.
+t.feature`dateSelector
+t.before[{
+    .dbt.rmrf .dbt.db;
+    .Q.dd[.dbt.db;`flat] set ([] a: 1 2);
+    .Q.dd[.dbt.db;`s`] set ([] a: 1 2);
+    {.Q.dd[.dbt.db;x,`p`] set ([] a: 1 2)} each `2026.01.01`2026.01.02}]
+
+t.assertTrue[{.dbt.errStarts[{.dbt.m.fnCol[.dbt.db;`s;`a;neg;2026.01.01]}; "ETABLETYPE: "]}; ([name: "fnCol rejects a date selector on a splayed table"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.castCol[.dbt.db;`flat;`a;`float;2026.01.01]}; "ETABLETYPE: "]}; ([name: "castCol rejects a date selector on a flat table"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.rmAttr[.dbt.db;`s;`a;2026.01.01]}; "ETABLETYPE: "]}; ([name: "rmAttr rejects a date selector on a splayed table"])]
+t.assertMatch[{get .Q.dd[.dbt.db;`s`a]}; 1 2; ([name: "the splayed column is unchanged"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.fnCol[.dbt.db;`p;`a;neg;2026.02.01]}; "ENOTFOUND: "]}; ([name: "a date selector that matches no partition fails"])]
+t.assertMatch[{.dbt.m.fnCol[.dbt.db;`p;`a;neg;2026.01.02]; get each .Q.dd[.dbt.db;] each (`2026.01.01`p`a;`2026.01.02`p`a)}; (1 2;-1 -2); ([name: "a date selector restricts a partitioned table"])]
+
+
+// plan reports the paths and conflicts of an operation without changing anything.
+t.feature`plan
+t.before[{
+    .dbt.rmrf .dbt.db;
+    {.Q.dd[.dbt.db;x,`t`] set ([] a: 1 2; b: 3 4)} each `2026.01.01`2026.01.02`2026.01.03;
+    .Q.dd[.dbt.db;`flat] set ([] a: 1 2)}]
+
+t.assertMatch[{select step, status from .dbt.m.plan[`addCol; (.dbt.db;`t;`c;0)]}; ([] step: 1 2 3; status: `ok`ok`ok); ([name: "addCol plan lists partitions, the most recent last"])]
+t.assertMatch[{.dbt.m.plan[`delCol; (.dbt.db;`t;`a)]`path}; reverse .Q.dd[.dbt.db;] each (`2026.01.01`t;`2026.01.02`t;`2026.01.03`t); ([name: "delCol plan lists the most recent partition first"])]
+t.assertMatch[{.dbt.m.plan[`renameCol; (.dbt.db;`t;`a;`b)]`status}; 3#`conflict; ([name: "renameCol plan reports an existing target column"])]
+t.assertTrue[{all .dbt.m.plan[`renameCol; (.dbt.db;`t;`a;`b)][`detail] like "EEXIST: *"}; ([name: "the detail is the error the operation would signal"])]
+t.assertMatch[{.dbt.m.plan[`renameTab; (.dbt.db;`t;`u)]`status}; 3#`ok; ([name: "renameTab plan"])]
+t.assertMatch[{.dbt.m.plan[`renameTab; (.dbt.db;`t;`1u)]`status}; enlist `conflict; ([name: "renameTab plan reports an invalid name"])]
+t.assertMatch[{.dbt.m.plan[`delCol; (.dbt.db;`flat;`a)]`detail}; enlist "ELASTCOL: Cannot delete the only column a of ", 1_string .Q.dd[.dbt.db;`flat]; ([name: "delCol plan reports the last column"])]
+t.assertMatch[{.dbt.m.plan[`fnCol; (.dbt.db;`t;`a;neg;2026.01.02)]`path}; enlist .Q.dd[.dbt.db;`2026.01.02`t]; ([name: "fnCol plan restricts to the dates"])]
+t.assertTrue[{all .dbt.m.plan[`fnCol; (.dbt.db;`flat;`a;neg;2026.01.02)][`detail] like "ETABLETYPE: *"}; ([name: "fnCol plan reports a date selector on a flat table"])]
+t.assertTrue[{all .dbt.m.plan[`addCol; (.dbt.db;`nope;`c;0)][`detail] like "ENOTFOUND: *"}; ([name: "addCol plan reports a missing table"])]
+t.assertTrue[{all .dbt.m.plan[`addTab; (.dbt.db;`flat;();`flat)][`detail] like "EEXIST: *"}; ([name: "addTab plan reports an existing table"])]
+t.assertMatch[{.dbt.m.plan[`addTab; (.dbt.db;`new;();`partitioned)]`status}; 3#`ok; ([name: "addTab plan lists the partitions of a new table"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.plan[`nosuch; (.dbt.db;`t)]}; "EARGS: "]}; ([name: "plan rejects an unknown operation"])]
+t.assertMatch[{
+    .dbt.rmrf .dbt.db2: hsym `$(1_string .dbt.db),"_empty";
+    .dbt.os.mkdir .dbt.db2;
+    r: .dbt.m.plan[`addCol; (.dbt.db2;`t;`c;0)];
+    .dbt.rmrf .dbt.db2;
+    (r`status; all r[`detail] like "ENOTFOUND: No partitions*")};
+  (enlist `conflict; 1b); ([name: "plan reports a database without partitions"])]
+t.assertMatch[{
+    .dbt.m.plan[`addCol; (.dbt.db;`t;`c;0)]; .dbt.m.plan[`delTab; (.dbt.db;`t)];
+    ({get x,`.d} each .Q.dd[.dbt.db;] each (`2026.01.01`t;`2026.01.02`t;`2026.01.03`t); (`#) key .dbt.db)};
+  (3#enlist `a`b; `2026.01.01`2026.01.02`2026.01.03`flat);
+  ([name: "plan does not change the database"])]
+
+
+// fnCol writes only a list with the count of the column, and evaluates the function once.
+t.feature`fnColResult
+t.before[{
+    .dbt.rmrf .dbt.db;
+    .dbt.calls: 0;
+    .Q.dd[.dbt.db;`s`] set ([] a: 1 2; b: 3 4);
+    .Q.dd[.dbt.db;`flat] set ([] a: 1 2; b: 3 4);
+    .Q.dd[.dbt.db;`keyed] set ([k: `x`y] a: 1 2; b: 3 4)}]
+
+t.assertTrue[{.dbt.errStarts[{.dbt.m.fnCol[.dbt.db;`s;`a;{`p`q!x}]}; "ELENGTH: "]}; ([name: "fnCol rejects a dictionary of the same count (splayed)"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.fnCol[.dbt.db;`flat;`a;{`p`q!x}]}; "ELENGTH: "]}; ([name: "fnCol rejects a dictionary of the same count (flat)"])]
+t.assertMatch[{get .Q.dd[.dbt.db;`s`a]}; 1 2; ([name: "the splayed column is unchanged"])]
+t.assertMatch[{.dbt.m.fnCol[.dbt.db;`flat;`a;{.dbt.calls+:1; x+10}]; (.dbt.calls; (get .Q.dd[.dbt.db;`flat])`a)}; (1; 11 12); ([name: "flat fnCol evaluates the function once and writes its result"])]
+t.assertMatch[{.dbt.m.fnCol[.dbt.db;`keyed;`a;neg]; get .Q.dd[.dbt.db;`keyed]}; ([k: `x`y] a: -1 -2; b: 3 4); ([name: "fnCol on a keyed flat table"])]
+t.assertMatch[{.dbt.m.fnCol[.dbt.db;`keyed;`k;reverse]; get .Q.dd[.dbt.db;`keyed]}; ([k: `y`x] a: -1 -2; b: 3 4); ([name: "fnCol on the key column of a keyed flat table"])]
+
+
+// addTab checks the table type and the name against every layout.
+t.feature`addTabCollisions
+t.before[{
+    .dbt.rmrf .dbt.db;
+    .Q.dd[.dbt.db;`flat] set ([] a: 1 2);
+    .Q.dd[.dbt.db;`s`] set ([] a: 1 2);
+    {.Q.dd[.dbt.db;x,`p`] set ([] a: 1 2)} each `2026.01.01`2026.01.02}]
+
+t.assertTrue[{.dbt.errStarts[{.dbt.m.addTab[.dbt.db;`x;([] a: 1 2);`typo]}; "ETABLETYPE: "]}; ([name: "addTab rejects an unknown table type"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.addTab[.dbt.db;`flat;([] a: 1 2);`partitioned]}; "EEXIST: "]}; ([name: "partitioned table named like a flat table"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.addTab[.dbt.db;`s;([] a: 1 2);`partitioned]}; "EEXIST: "]}; ([name: "partitioned table named like a splayed table"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.addTab[.dbt.db;`p;([] a: 1 2);`flat]}; "EEXIST: "]}; ([name: "flat table named like a partitioned table"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.addTab[.dbt.db;`p;([] a: 1 2);`splayed]}; "EEXIST: "]}; ([name: "splayed table named like a partitioned table"])]
+t.assertMatch[{key .dbt.db}; `s#`2026.01.01`2026.01.02`flat`s; ([name: "nothing was created"])]
+
+
+// plan agrees with the operation.
+t.feature`planAgrees
+t.before[{
+    .dbt.rmrf .dbt.db;
+    {.Q.dd[.dbt.db;x,`t`] set ([] a: 1 2; b: 3 4)} each `2026.01.01`2026.01.02;
+    .Q.dd[.dbt.db;`2026.01.01`u] set ();
+    .dbt.os.mkdir .Q.dd[.dbt.db;`2026.01.02`u]}]
+
+t.assertTrue[{all .dbt.m.plan[`addCol; (.dbt.db;`t;`c)][`detail] like "EARGS: *"}; ([name: "plan reports a wrong number of parameters"])]
+t.assertMatch[{.dbt.m.plan[`copyTab; (.dbt.db;`t;`u)]`status}; 2#`conflict; ([name: "plan reports a copyTab target that is an existing directory"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.copyTab[.dbt.db;`t;`u]}; "EEXIST: "]}; ([name: "copyTab fails before it changes anything"])]
+t.assertMatch[{
+    .Q.dd[.dbt.db;`2026.01.01`t`orphan] set 1 2;
+    .dbt.m.plan[`addCol; (.dbt.db;`t;`c;0)]`status};
+  `warning`ok; ([name: "an unrelated orphan file is a warning for addCol"])]
+t.assertMatch[{count .dbt.m.addCol[.dbt.db;`t;`c;0]}; 2; ([name: "addCol accepts an unrelated orphan file"])]
+t.assertMatch[{.dbt.m.plan[`addCol; (.dbt.db;`t;`orphan;0)]`status}; `conflict`ok; ([name: "an orphan file named like the new column is a conflict"])]
+
+
+// listCols only needs the table in the most recent partition.
+t.feature`listColsLatest
+t.before[{
+    .dbt.rmrf .dbt.db;
+    .Q.dd[.dbt.db;`2026.01.01`other`] set ([] a: 1 2);
+    .Q.dd[.dbt.db;`2026.01.02`t`] set ([] a: 1 2; b: 3 4)}]
+
+t.assertMatch[{.dbt.m.listCols[.dbt.db;`t]}; `a`b; ([name: "listCols ignores older partitions without the table"])]
+
+
+// plan agrees with the operation, part 2.
+t.feature`planAgrees2
+t.before[{
+    .dbt.rmrf .dbt.db;
+    .dbt.p1: .Q.dd[.dbt.db;`2026.01.01`t];
+    {.Q.dd[.dbt.db;x,`t`] set ([] a: 1 2; b: 3 4)} each `2026.01.01`2026.01.02;
+    .Q.dd[.dbt.db;`flat] set ([] a: 1 2; b: 3 4);
+    .Q.dd[.dbt.db;`s`] set ([] a: 1 2; b: 3 4);
+    .dbt.rmrf .Q.dd[.dbt.p1;`.d]}]
+
+t.assertTrue[{(`conflict in .dbt.m.plan[`delCol; (.dbt.db;`t;`a)]`status) and 1 < count .dbt.err {.dbt.m.delCol[.dbt.db;`t;`a]}}; ([name: "a missing .d is a conflict for delCol, as the operation fails"])]
+t.assertMatch[{first .dbt.m.plan[`renameCol; (.dbt.db;`t;`a;`c)]`status}; `conflict; ([name: "a missing .d is a conflict for renameCol"])]
+t.assertMatch[{.dbt.m.plan[`delTab; (.dbt.db;`flat)]`action}; enlist "delete the file"; ([name: "delTab plan of a flat table"])]
+t.assertMatch[{.dbt.m.plan[`delTab; (.dbt.db;`s)]`action}; enlist "move to the trash, then delete"; ([name: "delTab plan of a splayed table"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.addTab[.dbt.db;`$"hidden$";([] a: 1 2);`splayed]}; "ENAME: "]}; ([name: "addTab rejects a name the loader skips"])]
+t.assertMatch[{.dbt.m.plan[`addTab; (.dbt.db;`$"hidden$";([] a: 1 2);`splayed)]`status}; enlist `conflict; ([name: "addTab plan rejects a name the loader skips"])]
+t.assertMatch[{key .dbt.db}; `s#`2026.01.01`2026.01.02`flat`s; ([name: "no table was created"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.reorderCols[.dbt.db;`s;`b`b]}; "EDUP: "]}; ([name: "reorderCols rejects duplicate columns (splayed)"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.reorderCols[.dbt.db;`flat;`b`b]}; "EDUP: "]}; ([name: "reorderCols rejects duplicate columns (flat)"])]
+t.assertMatch[{.dbt.m.plan[`reorderCols; (.dbt.db;`s;`b`b)]`status}; enlist `conflict; ([name: "reorderCols plan reports duplicate columns"])]
+t.assertMatch[{get .Q.dd[.dbt.db;`s`.d]}; `a`b; ([name: "the column order is unchanged"])]
+
+
+// addMissingCols with a single partition that is the reference does nothing.
+t.feature`addMissingColsSingle
+t.before[{
+    .dbt.rmrf .dbt.db;
+    .dbt.p1: .Q.dd[.dbt.db;`2026.01.01`t];
+    .Q.dd[.dbt.p1;`] set ([] a: 1 2)}]
+
+t.assertMatch[{r: .dbt.m.plan[`addMissingCols; (.dbt.db;`t;.dbt.p1)]; (count r; first r`status)}; (1; `ok); ([name: "plan"])]
+t.assertMatch[{.dbt.m.addMissingCols[.dbt.db;`t;.dbt.p1]}; `symbol$(); ([name: "the operation changes nothing"])]
+
+
+// addMissingCols does not overwrite existing column files, and plan agrees.
+t.feature`addMissingColsSafety
+t.before[{
+    .dbt.rmrf .dbt.db;
+    .dbt.good: .Q.dd[.dbt.db;`2026.01.03`t];
+    .dbt.p1: .Q.dd[.dbt.db;`2026.01.01`t];
+    .dbt.p2: .Q.dd[.dbt.db;`2026.01.02`t];
+    .Q.dd[.dbt.good;`] set ([] a: 1 2 3; b: 4 5 6; c: 7 8 9);
+    .Q.dd[.dbt.p1;`] set ([] a: 1 2 3; b: 4 5 6);
+    .Q.dd[.dbt.p2;`] set ([] a: 1 2 3; b: 4 5 6)}]
+
+// c.1: a column file that .d does not list
+t.assertTrue[{.Q.dd[.dbt.p2;`c] set 10 11 12; 1b}; ([name: "setup: unlisted column file"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.addMissingCols[.dbt.db;`t;.dbt.good]}; "EEXIST: "]}; ([name: "an unlisted column file is not overwritten"])]
+t.assertMatch[{(get .Q.dd[.dbt.p2;`c]; get .Q.dd[.dbt.p1;`.d])}; (10 11 12; `a`b); ([name: "nothing was changed in any partition"])]
+t.assertMatch[{.dbt.m.plan[`addMissingCols; (.dbt.db;`t;.dbt.good)]`status}; `ok`conflict; ([name: "plan reports the unlisted column file as a conflict"])]
+// a missing .d
+t.assertTrue[{hdel .Q.dd[.dbt.p2;`c]; hdel .Q.dd[.dbt.p2;`.d]; 1b}; ([name: "setup: missing .d"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.addMissingCols[.dbt.db;`t;.dbt.good]}; "ENOTFOUND: "]}; ([name: "a missing .d is an error"])]
+t.assertMatch[{(get .Q.dd[.dbt.p2;`a]; key .Q.dd[.dbt.p1;`c])}; (1 2 3; ()); ([name: "the intact columns are unchanged and no partition was changed"])]
+t.assertMatch[{.dbt.m.plan[`addMissingCols; (.dbt.db;`t;.dbt.good)]`status}; `ok`conflict; ([name: "plan reports the missing .d as a conflict"])]
+t.assertMatch[{.dbt.m.plan[`addCol; (.dbt.db;`t;`z;0)]`status}; `ok`conflict`ok; ([name: "plan reports a missing .d as a conflict for addCol"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.addCol[.dbt.db;`t;`z;0]}; "ENOTFOUND: "]}; ([name: "addCol fails if .d is missing"])]
+t.assertMatch[{get .Q.dd[.dbt.p1;`.d]}; `a`b; ([name: "addCol changed no partition"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.delCol[.dbt.db;`t;`a]}; "ENOTFOUND: "]}; ([name: "delCol fails if .d is missing"])]
+t.assertMatch[{get .Q.dd[.dbt.p1;`.d]}; `a`b; ([name: "delCol changed no partition"])]
+
+
+// addMissingCols checks the files of the reference, and addCol does not touch the domain if it fails.
+t.feature`addMissingColsReference
+t.before[{
+    .dbt.rmrf .dbt.db;
+    .dbt.good: .Q.dd[.dbt.db;`2026.01.03`t];
+    .dbt.p1: .Q.dd[.dbt.db;`2026.01.01`t];
+    .dbt.p2: .Q.dd[.dbt.db;`2026.01.02`t];
+    .Q.dd[.dbt.good;`] set ([] a: 1 2 3; b: 4 5 6; c: 7 8 9);
+    .Q.dd[.dbt.p1;`] set ([] a: 1 2 3; b: 4 5 6);
+    .Q.dd[.dbt.p2;`] set ([] a: 1 2 3; b: 4 5 6);
+    hdel .Q.dd[.dbt.good;`c]}]
+
+t.assertTrue[{.dbt.errStarts[{.dbt.m.addMissingCols[.dbt.db;`t;.dbt.good]}; "ENOTFOUND: "]}; ([name: "a column file listed in the reference .d is missing"])]
+t.assertMatch[{(get .Q.dd[.dbt.p1;`.d]; get .Q.dd[.dbt.p2;`.d])}; (`a`b;`a`b); ([name: "no target partition was changed"])]
+t.assertMatch[{.dbt.m.plan[`addMissingCols; (.dbt.db;`t;.dbt.good)]`status}; `conflict`conflict; ([name: "plan reports the incomplete reference"])]
+
+t.before[{
+    .dbt.rmrf .dbt.db;
+    .Q.dd[.dbt.db;`2026.01.01`t`] set ([] a: 1 2);
+    .Q.dd[.dbt.db;`2026.01.02`t`] set ([] a: 1 2);
+    .dbt.sym: .Q.dd[.dbt.db;`sym];
+    .dbt.sym set `old;
+    hdel .Q.dd[.dbt.db;`2026.01.01`t`.d]}]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.addCol[.dbt.db;`t;`s;`brandNew]}; "ENOTFOUND: "]}; ([name: "addCol fails if a .d is missing"])]
+t.assertMatch[{get .dbt.sym}; `old; ([name: "the sym file was not changed"])]
+
+
+t.teardown[];
+.dbt.rmrf .dbt.db;
+.dbt.rmrf .dbt.logFile;
+
+report: t.getReport[];
+failed: select feature, name, status, details from report where status in `fail`error;
+-1 string[count report], " assertions, ", string[count failed], " failed";
+{-1 string[x`status]," ",string[x`feature],": ",x`name;
+  -1 "  expected: ",.Q.s1 x[`details;`expected];
+  -1 "  actual:   ",.Q.s1 x[`details;`actual]} each failed;
+if["-junit" in .z.x; hsym[`$.z.x 1+.z.x?"-junit"] 0: t.junitReport report];
+if[not "-debug" in .z.x; exit `int$0<count failed];

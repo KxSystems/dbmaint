@@ -1,6 +1,46 @@
-# DBmaint Module Release Notes
+# DBMaint Module Release Notes
 
 _This document provides the version history of the KDB-X DBmaint Module, detailing released versions, fixes, and improvements._
+
+## 3.0.0
+
+**Release Date**: 2026-12-04
+
+### Fixes and Improvements
+
+- Safer order of operations: if a change stops part way, the database can still be loaded. See [Order of operations](reference.md#order-of-operations).
+    - Additions are made in the most recent partition last, removals there first.
+    - `addCol`, `copyCol` and `addMissingCols` write column files before `.d` lists them. `.d` is replaced with `set` instead of being appended to.
+    - `delCol` removes the column from all `.d` files before it deletes any column file.
+    - `renameCol` hard-links the new column name, rewrites `.d`, then deletes the old name, so the column is never missing.
+    - `addTab` and `copyTab` build new table directories in a `dbmaint.staging$` directory and move them into place in one rename.
+    - `delTab` moves table directories to a `dbmaint.trash$` directory before it deletes them.
+- Functions that change the database return the paths of the tables they changed. See [Return values and errors](reference.md#return-values-and-errors).
+- Error messages start with a stable error code, for example `EEXIST: Column price exists in db/2026.04.01/trade`.
+- New function `plan`: a read-only preflight that lists the resolved partitions and paths in execution order, and the conflicts the operation would hit. See [Preflight](reference.md#preflight).
+- Progress logging, with a default logger from the KX Logging module. New functions `setLogger` and `getLogger` set and get the logger.
+- Files are copied, linked and checked with the OS module, and moved with `mv` run through `os.proc.start` (the OS module has no rename), instead of `system` commands. Copies keep the compression of the files. Copies and moves of partitions now run in parallel.
+- Tests use the KX Unit Test module, and cover segmented databases, integer partitions, date restrictions, logging and the order of operations.
+- fix: segmented databases (`par.txt`) failed with a `rank` error. Relative paths in `par.txt` are resolved from the database root, as the KDB-X loader does, not from the working directory.
+- fix: `addMissingCols` filled missing columns with nested values instead of typed nulls (and empty items for nested columns).
+- fix: `addMissingCols` replaced existing column files that `.d` did not list (or all columns, if `.d` was missing) with nulls. It checks the reference and all partitions first, and fails with `EEXIST` or `ENOTFOUND`, for example if the reference lacks a column file that its `.d` lists.
+- fix: `addCol`, `delCol`, `renameCol` and `copyCol` check that every partition has a `.d` before they change any partition. `addCol` enumerates a symbol default after the checks, so a rejected call no longer adds the symbol to the domain.
+- fix: `castCol` to `"string"` failed.
+- fix: `castCol`, `setAttr` and `rmAttr` failed when passed a list of dates.
+- fix: `addCol` validated the table name instead of the new column name.
+- fix: `fnCol` (therefore `castCol`, `setAttr` and `rmAttr`) wrote a column of a different count, or a dictionary, which made the table unreadable. It fails with `ELENGTH` now, before writing.
+- fix: `fnCol`, `castCol`, `setAttr` and `rmAttr` ignored a date selector on a flat or splayed table and changed the whole column. They fail with `ETABLETYPE` now.
+- fix: functions fail with `ENOTFOUND` if the database has no partitions for the table, instead of returning without a change (`checkTabExistence` returned `1b`).
+- fix: `delCol` fails with `ELASTCOL`, before changing anything, if it would remove the only column of a table. The database could not be loaded after that.
+- fix: `listCols` failed on segmented databases and picked the wrong partition of an integer-partitioned database. It finds partitions like the other functions.
+- fix: `reorderCols` fails with `EDUP` if a column is listed twice. It wrote the duplicate to `.d`.
+- fix: `delCol` on a flat table did not preserve compression.
+- fix: `checkDotDEquality` returns `0b` for tables that are not partitioned.
+- fix: existence checks treat an empty directory as existing.
+- NUC: `addTab` fails with `ENAME` for a table name that is not valid, for example one ending in `$`, which the loader skips.
+- NUC: `addTab` fails with `EEXIST` if the name is used by a table of any type (flat, splayed, or in any partition), instead of overwriting or shadowing it. It fails with `ETABLETYPE` for an unknown table type, which was treated as `partitioned`.
+- NUC: error messages have an error code prefix. Code that matches error messages exactly needs to be updated.
+- NUC: the OS module is required. The Logging module is required unless you set your own logger with `setLogger`.
 
 ## 2.0.0
 
@@ -33,7 +73,7 @@ _This document provides the version history of the KDB-X DBmaint Module, detaili
 
 ### Fixes and Improvements
 
-The DBmaint module was developed based on [dbmaint.q](https://github.com/KxSystems/kdb/blob/master/utils/dbmaint.md). Key changes include:
+The DBMaint module was developed based on [dbmaint.q](https://github.com/KxSystems/kdb/blob/master/utils/dbmaint.md). Key changes include:
 
 - Clearer function and variable names, adopting camel case for consistency.
 - Support for splayed, partitioned, and segmented databases.

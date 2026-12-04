@@ -5,7 +5,65 @@
 
     @description
         Database Maintenance.
+
+        Multi-file changes are ordered so that every intermediate state can be loaded and queried, see
+        https://code.kx.com/kdb-x/how_to/interact_with_databases/atomicity.html
+        - a column file is written before it is listed in .d, and removed from .d before it is deleted
+        - additions are made in the most recent partition last, removals there first
+        - new table directories are written to a staging area and moved into place in one rename
+        - deleted table directories are moved to a trash area before they are deleted
+        Staging and trash areas are $-suffixed directories in the database (or segment) root, so the loader ignores them.
 \
+
+os:use`kx.os;
+
+// @brief Signal an error whose message starts with a stable error code, e.g. "EEXIST: Column x exists in t".
+// @param code symbol Error code.
+// @param msg string Error description.
+fail:{[code:`s;msg] 'string[code],": ",msg};
+
+// Logging
+
+logger:(::);
+
+// @brief Set the logger used by the maintenance functions.
+// @param l dict Logger with info, warn and error functions, each taking a string, e.g. one created by kx.log's createLog.
+setLogger:{[l]
+    if[not 99h ~ type l; fail[`ELOGGER] "Logger must be a dictionary"];
+    if[not all `info`warn`error in key l; fail[`ELOGGER] "Logger must have info, warn and error functions"];
+    .z.m.logger:l;
+ };
+
+// @brief Get the logger used by the maintenance functions.
+// Creates a logger with kx.log's createLog on first use if none was set by setLogger.
+// @return dict Logger.
+getLogger:{[]
+    if[(::) ~ logger; .z.m.logger:(use`kx.log)[`createLog][]];
+    logger
+ };
+
+logInfo:{getLogger[][`info] x;};
+logWarn:{getLogger[][`warn] x;};
+logError:{getLogger[][`error] x;};
+logDebug:{l:getLogger[]; if[`debug in key l; l[`debug] x];};
+
+// @brief Short string representation of a parameter for log messages.
+fmtArg:{[x] $[.Q.qt x; "<table of ",string[count x]," rows>"; 100<count s:.Q.s1 x; (97#s),"..."; s]};
+
+// @brief Wrap a maintenance function so that its start, completion and failure are logged.
+// @param name symbol Function name.
+// @param variadic boolean 1b if fn takes its parameters as a single list.
+// @param fn function Function to wrap.
+// @return function Variadic function.
+logged:{[name;variadic;fn]
+    ('[{[name;variadic;fn;p]
+        logInfo string[name],"[",("; " sv fmtArg each p),"] started";
+        st:.z.p;
+        r:@[$[variadic; fn; .[fn]]; p; {[name;e] logError string[name]," failed: ",e; 'e}[name]];
+        logInfo string[name]," completed in ",string[.z.p-st],$[11h ~ type r; ", changed ",string[count r]," table(s)"; ""];
+        r
+     }[name;variadic;fn];enlist])
+ };
 
 
 // @brief Check if a table exists in all partitions of a database.
@@ -35,10 +93,10 @@ checkColFiles:{[db:getFSym;tname:`s]
 // @param db string|symbol|file symbol Path to database root.
 // @param tname symbol Table name.
 checkDotDEquality:{[db:getFSym;tname:`s]
-    if[not `partOrMissing ~ getTableType[db;tname]; 0b];
+    if[not `partOrMissing ~ getTableType[db;tname]; :0b];
     d:differ get each .Q.dd[;`.d] each p:buildTablePaths[db;tname];
     if[1< sum d;
-        '".d mismatch at: ", 1_string first 1_p where d];
+        fail[`EDOTD] ".d mismatch at: ", 1_string first 1_p where d];
     1b
  }
 
@@ -50,78 +108,118 @@ checkDotDEquality:{[db:getFSym;tname:`s]
 // @param opt dict optional parameters as a dictionary with keys:
 //      - domain symbol Sym file (domain) name. Default: `sym. Only used if table has symbol columns. Otherwise ignored.
 //      - compparam int[3]|dict Default: 0 0 0. Compression parameter passed to `set`.
-addTab:('[{[p]
-    if[not count[p] in 4 5; '"four or five parameters must be passed to addTab"];
-    (db:getFSym;tname:`s;data; tabletype:`s):4#p;
+// @return fileSymbols Paths of the new table: the flat table file, or its table directories in partition order.
+addTab:logged[`addTab;1b] {[p]
+    if[not count[p] in 4 5; fail[`EARGS] "four or five parameters must be passed to addTab"];
+    (db:getFSym;tname:getName;data; tabletype:`s):4#p;
     opt: ([domain:`sym; compparam: 0 0 0i]);
     if[5=count p; opt,:p 4;];
 
+    if[not tabletype in `flat`splayed`partitioned;
+        fail[`ETABLETYPE] "Table type must be flat, splayed or partitioned, not ", string tabletype];
+    tdirs: addTabPaths[db;tname;tabletype];
     if[tabletype ~ `flat;
         (.Q.dd[db;tname], $[99h ~ type opt`compparam;enlist;] opt`compparam) set data;
-        :()];
+        logInfo "Added flat table ", 1_string .Q.dd[db;tname];
+        :tdirs];
 
-    add1Tab[;db;opt `domain;data;"i"$opt`compparam] each $[tabletype~`splayed;
-        enlist .Q.dd[db;tname];
-        checkTablePathsNotExist buildTablePaths[db;tname]];
- };enlist]);
+    part: tabletype ~ `partitioned;
+    data: .Q.ens[db;data;opt `domain];
+    id: newRunId[];
+    latestLast[add1Tab[part;id;"i"$opt`compparam;data]; tdirs];
+    removeAux[auxPath[`staging;id;part] each tdirs; part];
+    byPartition tdirs
+ };
+
+// @brief Paths of a new table. Fails if the name is used by a table of any type: a flat or splayed table in
+// the database root, or a table in any partition.
+// @param tabletype symbol `flat, `splayed or `partitioned.
+// @return fileSymbols The flat file, the splayed directory or the partition table directories.
+addTabPaths:{[db;tname;tabletype]
+    checkTablePathsNotExist (enlist .Q.dd[db;tname]), buildTablePaths1 . (db;tname);
+    $[tabletype ~ `partitioned; buildTablePaths[db;tname]; enlist .Q.dd[db;tname]]
+ };
 
 // @brief Delete a table from a database.
 // @param db string|symbol|file symbol Path to database root.
 // @param tname symbol Table name.
-delTab:{[db:getFSym;tname:`s]
+// @return fileSymbols Paths of the deleted table: the flat table file, or its table directories in partition order.
+delTab:logged[`delTab;0b] {[db:getFSym;tname:`s]
     t:getTableType[db;tname];
-    if[t ~ `flat; hdel .Q.dd[db;tname]; :()];
-    del1Tab peach $[`splayed ~ t;
-        enlist .Q.dd[db;tname];
-        checkTablePathsExist buildTablePaths[db;tname]]
+    if[t ~ `flat;
+        hdel .Q.dd[db;tname];
+        logInfo "Deleted flat table ", 1_string .Q.dd[db;tname];
+        :enlist .Q.dd[db;tname]];
+    part: `partOrMissing ~ t;
+    tdirs: $[part; checkTablePathsExist buildTablePaths[db;tname]; enlist .Q.dd[db;tname]];
+    id: newRunId[];
+    logInfo "Phase 1/2: moving table directories to trash";
+    latestFirst[trash1Tab[part;id]; tdirs];
+    logInfo "Phase 2/2: deleting trash";
+    trash: auxPath[`trash;id;part] each tdirs;
+    @[{[part;trash] rmrf peach trash; removeAux[trash;part]}[part];
+        trash;
+        {logWarn "Could not delete trash, remove it manually: ", x}];
+    byPartition tdirs
   };
 
 // @brief Rename a table.
 // @param db string|symbol|file symbol Path to database root.
 // @param old symbol Current table name.
 // @param new symbol New table name.
-renameTab:{[db:getFSym;old:`s;new:getName]
-    if[old ~ new; '"New table name must be different from old table name"];
+// @return fileSymbols Paths of the renamed table under its new name, in partition order.
+renameTab:logged[`renameTab;0b] {[db:getFSym;old:`s;new:getName]
+    if[old ~ new; fail[`ESAME] "New table name must be different from old table name"];
     if[old in key db;
         if[new in key db;
-            '"kdb+ object ", string[new], " found at: ", 1_ string db];
+            fail[`EEXIST] "kdb+ object ", string[new], " found at: ", 1_ string db];
         rename[.Q.dd[db;old]; .Q.dd[db;new]];
-        :()];
-    (rename .) each flip (
-        checkTablePathsExist buildTablePaths[db;old];
-        checkTablePathsNotExist buildTablePaths[db;new])
+        logInfo "Renamed ", (1_string .Q.dd[db;old]), " to ", 1_string .Q.dd[db;new];
+        :enlist .Q.dd[db;new]];
+    tdirs: checkTablePathsExist buildTablePaths[db;old];
+    checkTablePathsNotExist buildTablePaths[db;new];
+    latestLast[rename1Tab[new]; tdirs];
+    sibling[new] each byPartition tdirs
  };
 
 // @brief Copy a table.
 // @param db string|symbol|file symbol Path to database root.
 // @param src symbol Current table name.
 // @param dst symbol New table name.
-copyTab:{[db:getFSym;src:`s;dst:getName]
-    if[src ~ dst; '"Target table name must be different from source table name"];
-    if[src in key db;
-        if[dst in key db;
-            '"kdb+ object ", string[dst], " found at: ", 1_ string db];
-        copy[.Q.dd[db;src]; .Q.dd[db;dst]];
-        :()];
-    (copy .) each flip (
-        checkTablePathsExist buildTablePaths[db;src];
-        checkTablePathsNotExist buildTablePaths[db;dst])
+// @return fileSymbols Paths of the new copy, in partition order.
+copyTab:logged[`copyTab;0b] {[db:getFSym;src:`s;dst:getName]
+    if[src ~ dst; fail[`ESAME] "Target table name must be different from source table name"];
+    part: not src in key db;
+    tdirs: $[part;
+        [t: checkTablePathsExist buildTablePaths[db;src];
+         checkTablePathsNotExist buildTablePaths[db;dst];
+         t];
+        [if[dst in key db;
+            fail[`EEXIST] "kdb+ object ", string[dst], " found at: ", 1_ string db];
+         enlist .Q.dd[db;src]]];
+    id: newRunId[];
+    latestLast[copy1Tab[part;id;dst]; tdirs];
+    removeAux[auxPath[`staging;id;part] each sibling[dst] each tdirs; part];
+    sibling[dst] each byPartition tdirs
  };
 
 // @brief Reorder the columns across all partitions of a table.
 // @param db string|symbol|file symbol Path to database root.
 // @param tname symbol Table name.
 // @param order symbols New ordering of the columns (some or all).
-reorderCols:{[db:getFSym;tname:`s;order]
+// @return fileSymbols Paths of the changed table: the flat table file, or its table directories in partition order.
+reorderCols:logged[`reorderCols;0b] {[db:getFSym;tname:`s;order]
     order,:();
     t: getTableType[db;tname];
     if[t ~ `flat;
         verifyReorderCols[order;cols get db, tname];
         (.Q.dd[db;tname], getCompParam[.Q.dd[db;tname]]) set order xcols get db, tname;
-        :()];
+        logInfo "Reordered columns of ", 1_string .Q.dd[db;tname];
+        :enlist .Q.dd[db;tname]];
     paths: $[`splayed ~ t; enlist .Q.dd[db;tname]; checkTablePathsExist buildTablePaths[db;tname]];
     order verifyReorderCols/: get each paths,\: `.d;
-    reorder1Cols[;order] peach paths
+    reorder1Cols[;order] peach paths;
+    byPartition paths
   };
 
 
@@ -134,37 +232,60 @@ reorderCols:{[db:getFSym;tname:`s;order]
 // @param opt dict optional parameters as a dictionary with keys:
 //      - domain symbol Sym file (domain) name. Default: `sym. Only used if table has symbol columns. Otherwise ignored.
 //      - compparam int[3] Default: 0 0 0. Compression parameter passed to `set`.
-addCol:('[{[p]
-    if[not count[p] in 4 5; '"four or five parameters must be passed to addCol"];
-    (db:getFSym;tname:getName;cname:`s;default):4#p;
+// @return fileSymbols Paths of the changed table: the flat table file, or its table directories in partition order.
+addCol:logged[`addCol;1b] {[p]
+    if[not count[p] in 4 5; fail[`EARGS] "four or five parameters must be passed to addCol"];
+    (db:getFSym;tname:`s;cname:getName;default):4#p;
     opt: ([domain:`sym; compparam: 0 0 0i]);
     if[5=count p; opt,:p 4;];
     t: getTableType[db;tname];
     if[t ~ `flat;
         tab: get db, tname;
         if[cname in cols tab;
-            '"Column ", (string cname), " already exists in ", string tname];
+            fail[`EEXIST] "Column ", (string cname), " already exists in ", string tname];
         (.Q.dd[db;tname], opt`compparam) set @[tab; cname; :; (count tab)#enlist default];
-        :()];
+        logInfo "Added column ", string[cname], " to ", 1_string .Q.dd[db;tname];
+        :enlist .Q.dd[db;tname]];
+    tdirs: checkColPathNotExist[cname] $[`splayed ~ t;
+        enlist .Q.dd[db;tname]; checkTablePathsExist buildTablePaths[db;tname]];
+    checkDotDExist tdirs;
+    / enumerate after the checks: it appends new symbols to the domain
     if[11h=abs type default;
         default:.Q.dd[db;opt `domain]?default];
-    add1Col[;cname;default;"i"$opt`compparam] peach checkColPathNotExist[cname] $[`splayed ~ t;
-        enlist .Q.dd[db;tname]; checkTablePathsExist buildTablePaths[db;tname]];
- };enlist]);
+    latestLast[add1Col[;cname;default;"i"$opt`compparam]; tdirs];
+    byPartition tdirs
+ };
+
+// @brief Signal an error because deleting a column would leave a table without columns.
+failLastCol:{[cname:`s;tdir:`s]
+    fail[`ELASTCOL] "Cannot delete the only column ", string[cname], " of ", 1_string[tdir], ", use delTab to delete the table"};
 
 // @brief Delete a column from a database table.
 // @param db string|symbol|file symbol Path to database root.
 // @param tname symbol Table name.
 // @param cname symbol Column name.
-delCol:{[db:getFSym;tname:`s;cname:`s]
+// @return fileSymbols Paths of the changed table: the flat table file, or its table directories in partition order.
+delCol:logged[`delCol;0b] {[db:getFSym;tname:`s;cname:`s]
     t:getTableType[db;tname];
     if[t ~ `flat;
         if[not cname in cols get db, tname;
-            '"Column ", (string cname)," does not exist in ", string tname];
-        .Q.dd[db;tname] set (enlist cname) _  get db, tname;
-        :()];
-    del1Col[;cname] peach checkColPathExist[cname] $[`splayed ~ t; enlist .Q.dd[db;tname];
-      checkTablePathsExist buildTablePaths[db;tname]]
+            fail[`ENOTFOUND] "Column ", (string cname)," does not exist in ", string tname];
+        if[1=count cols get db, tname; failLastCol[cname; .Q.dd[db;tname]]];
+        (.Q.dd[db;tname], getCompParam[.Q.dd[db;tname]]) set (enlist cname) _  get db, tname;
+        logInfo "Deleted column ", string[cname], " from ", 1_string .Q.dd[db;tname];
+        :enlist .Q.dd[db;tname]];
+    tdirs: checkColPathExist[cname] $[`splayed ~ t; enlist .Q.dd[db;tname];
+      checkTablePathsExist buildTablePaths[db;tname]];
+    checkDotDExist tdirs;
+    if[count last1: tdirs where 1=count each get each .Q.dd[;`.d] each tdirs; failLastCol[cname; first last1]];
+    logInfo "Phase 1/2: removing ", string[cname], " from .d files";
+    latestFirst[{[cname;tdir]
+        setDotD[tdir; get[.Q.dd[tdir;`.d]] except cname];
+        logInfo "Removed ", string[cname], " from ", 1_string .Q.dd[tdir;`.d]
+        }[cname]; tdirs];
+    logInfo "Phase 2/2: deleting ", string[cname], " column files";
+    del1ColFiles[cname] peach tdirs;
+    byPartition tdirs
   };
 
 // @brief Rename a column across all partitions of a table.
@@ -172,18 +293,33 @@ delCol:{[db:getFSym;tname:`s;cname:`s]
 // @param tname symbol Table name.
 // @param old symbol Current column name.
 // @param new symbol New column name.
-renameCol: {[db:getFSym;tname:`s;old:`s;new:getName]
-    if[old ~ new; '"New column name must be different from old column name"];
+// @return fileSymbols Paths of the changed table: the flat table file, or its table directories in partition order.
+renameCol:logged[`renameCol;0b] {[db:getFSym;tname:`s;old:`s;new:getName]
+    if[old ~ new; fail[`ESAME] "New column name must be different from old column name"];
     t: getTableType[db;tname];
     if[t ~ `flat;
         if[not old in cols get db, tname;
-            '"Column ", (string old)," does not exist in ", string tname];
+            fail[`ENOTFOUND] "Column ", (string old)," does not exist in ", string tname];
         if[new in cols get db, tname;
-            '"Column ", (string new)," exists in ", string tname];
+            fail[`EEXIST] "Column ", (string new)," exists in ", string tname];
         (.Q.dd[db;tname], getCompParam[.Q.dd[db;tname]]) set (enlist[old]!enlist new) xcol get db, tname;
-        :()];
-    rename1Col[;old;new] each checkColPathExist[old] $[`splayed ~ t;
+        logInfo "Renamed column ", string[old], " to ", string[new], " in ", 1_string .Q.dd[db;tname];
+        :enlist .Q.dd[db;tname]];
+    tdirs: checkColPathExist[old] $[`splayed ~ t;
         enlist .Q.dd[db;tname]; checkTablePathsExist buildTablePaths[db;tname]];
+    checkColNotInDir[new] each tdirs;
+    checkDotDExist tdirs;
+    logInfo "Phase 1/3: linking ", string[new], " to ", string old;
+    link1Col[old;new] peach tdirs;
+    logInfo "Phase 2/3: renaming ", string[old], " to ", string[new], " in .d files";
+    {[old;new;tdir]
+        colNames: get .Q.dd[tdir;`.d];
+        setDotD[tdir; @[colNames; where colNames=old; :; new]];
+        logInfo "Renamed ", string[old], " to ", string[new], " in ", 1_string .Q.dd[tdir;`.d]
+        }[old;new] peach tdirs;
+    logInfo "Phase 3/3: deleting old column names ", string old;
+    del1ColFiles[old] peach tdirs;
+    byPartition tdirs
  };
 
 // @brief Copy a column across all partitions of a table.
@@ -191,19 +327,24 @@ renameCol: {[db:getFSym;tname:`s;old:`s;new:getName]
 // @param tname symbol Table name.
 // @param srcCol symbol Column name whose data will be copied.
 // @param dstCol symbol New column name that will be created.
-copyCol:{[db:getFSym;tname:`s;srcCol:`s;dstCol:getName]
-    if[srcCol ~ dstCol; '"Source and destination column names must be different"];
+// @return fileSymbols Paths of the changed table: the flat table file, or its table directories in partition order.
+copyCol:logged[`copyCol;0b] {[db:getFSym;tname:`s;srcCol:`s;dstCol:getName]
+    if[srcCol ~ dstCol; fail[`ESAME] "Source and destination column names must be different"];
     t:getTableType[db;tname];
     if[t ~ `flat;
         if[not srcCol in cols get db, tname;
-            '"Column ", (string srcCol)," does not exist in ", string tname];
+            fail[`ENOTFOUND] "Column ", (string srcCol)," does not exist in ", string tname];
         if[dstCol in cols get db, tname;
-            '"Column ", (string dstCol)," exists in ", string tname];
+            fail[`EEXIST] "Column ", (string dstCol)," exists in ", string tname];
         (.Q.dd[db;tname], getCompParam[.Q.dd[db;tname]]) set ![;();0b;(enlist dstCol)!enlist srcCol] get db, tname;
-        :()];
-    copy1Col[;srcCol;dstCol] each checkColPathExist[srcCol]
-        $[`splayed ~ t; enlist .Q.dd[db;tname];
+        logInfo "Copied column ", string[srcCol], " to ", string[dstCol], " in ", 1_string .Q.dd[db;tname];
+        :enlist .Q.dd[db;tname]];
+    tdirs: checkColPathExist[srcCol] $[`splayed ~ t; enlist .Q.dd[db;tname];
         checkTablePathsExist buildTablePaths[db;tname]];
+    checkColNotInDir[dstCol] each tdirs;
+    checkDotDExist tdirs;
+    latestLast[copy1Col[;srcCol;dstCol]; tdirs];
+    byPartition tdirs
  };
 
 // @brief Apply a function to a column across all partitions of a table.
@@ -212,18 +353,30 @@ copyCol:{[db:getFSym;tname:`s;srcCol:`s;dstCol:getName]
 // @param cname symbol Column name.
 // @param fn function Unary function to apply to the column.
 // @param dates date|date[] Optional: date or list of dates to restrict to.
-fnCol:('[{[p]
-    if[not count[p] in 4 5; '"four or five parameters must be passed to fnCol"];
+// @return fileSymbols Paths of the table whose column was rewritten, in partition order. Partitions where fn did not change the column are left out.
+fnColImpl:{[p]
+    if[not count[p] in 4 5; fail[`EARGS] "four or five parameters must be passed to fnCol"];
     (db:getFSym;tname:`s;cname:`s;fn):4#p;
     t: getTableType[db;tname];
+    if[(5=count p) and not t ~ `partOrMissing;
+        fail[`ETABLETYPE] "A date selector only applies to partitioned tables, ",string[tname]," is ",string t];
     if[t ~ `flat;
         if[not cname in cols get db, tname;
-            '"Column ", (string cname)," does not exist in ", string tname];
-        (.Q.dd[db;tname], getCompParam[.Q.dd[db;tname]]) set ![;();0b;(enlist cname)!enlist (fn;cname)] get db, tname;
-        :()];
-    fn1Col[;cname;fn] peach checkColPathExist[cname] $[t ~ `splayed; enlist .Q.dd[db;tname];
+            fail[`ENOTFOUND] "Column ", (string cname)," does not exist in ", string tname];
+        t0: get db, tname;
+        kc: keys t0;
+        tab: 0!t0;
+        newVal: fn tab cname;
+        checkFnResult[newVal; count tab; cname; 1_string .Q.dd[db;tname]];
+        tab: @[tab; cname; :; newVal];
+        (.Q.dd[db;tname], getCompParam[.Q.dd[db;tname]]) set $[count kc; kc xkey tab; tab];
+        logInfo "Updated column ", string[cname], " in ", 1_string .Q.dd[db;tname];
+        :enlist .Q.dd[db;tname]];
+    tdirs: byPartition checkColPathExist[cname] $[t ~ `splayed; enlist .Q.dd[db;tname];
         checkTablePathsExist buildTablePaths . (db;tname), $[5=count p;enlist p 4;()]];
-    };enlist]);
+    tdirs where fn1Col[;cname;fn] peach tdirs
+    };
+fnCol:logged[`fnCol;1b] fnColImpl;
 
 // @brief Cast a column to a given type.
 // @param db string|symbol|file symbol Path to database root.
@@ -231,11 +384,12 @@ fnCol:('[{[p]
 // @param cname symbol Column name.
 // @param typ short|char|symbol Type to cast column to. Pass "string" to cast to string type.
 // @param dates date|date[] Optional: date or list of dates to restrict to.
-castCol:('[{[p]
-    if[not count[p] in 4 5; '"four or five parameters must be passed to castCol"];
-    fn: $[string ~ p 3; string; p[3]$];
-    fnCol . (3#p),fn,$[5=count p;last p;()]
-    };enlist]);
+// @return fileSymbols See fnCol.
+castCol:logged[`castCol;1b] {[p]
+    if[not count[p] in 4 5; fail[`EARGS] "four or five parameters must be passed to castCol"];
+    fn: $["string" ~ p 3; string; p[3]$];
+    fnColImpl (3#p),fn,$[5=count p;enlist last p;()]
+    };
 
 // @brief Set an attribute on a column.
 // @param db string|symbol|file symbol Path to database root.
@@ -243,29 +397,34 @@ castCol:('[{[p]
 // @param cname symbol Column name.
 // @param attrb symbol Attribute (s, u, p, g).
 // @param dates date|date[] Optional: date or list of dates to restrict to.
-setAttr:('[{[p]
-    if[not count[p] in 4 5; '"four or five parameters must be passed to setAttr"];
-    fnCol . (3#p),(p[3]#),$[5=count p;last p;()]
-    };enlist]);
+// @return fileSymbols See fnCol.
+setAttr:logged[`setAttr;1b] {[p]
+    if[not count[p] in 4 5; fail[`EARGS] "four or five parameters must be passed to setAttr"];
+    fnColImpl (3#p),(p[3]#),$[5=count p;enlist last p;()]
+    };
 
 // @brief Remove an attribute from a column.
 // @param db string|symbol|file symbol Path to database root.
 // @param tname symbol Table name.
 // @param cname symbol Column name.
 // @param dates date|date[] Optional: date or list of dates to restrict to.
-rmAttr:('[{[p]
-    if[not count[p] in 3 4; '"three or four parameters must be passed to rmAttr"];
-    setAttr . (3#p),`,$[4=count p;last p;()]
-    };enlist]);
+// @return fileSymbols See fnCol.
+rmAttr:logged[`rmAttr;1b] {[p]
+    if[not count[p] in 3 4; fail[`EARGS] "three or four parameters must be passed to rmAttr"];
+    fnColImpl (3#p),(`#),$[4=count p;enlist last p;()]
+    };
 
 // @brief Add missing columns across all partitions of a table.
 // @param db string|symbol|file symbol Path to database root.
 // @param tname symbol Table name.
 // @param goodTdir string|symbol|file symbol Path of a table directory which has no missing columns.
-addMissingCols:{[db:getFSym;tname:`s;goodTdir:getFSym]
+// @return fileSymbols Table directories that columns were added to, in partition order.
+addMissingCols:logged[`addMissingCols;0b] {[db:getFSym;tname:`s;goodTdir:getFSym]
     if[not `partOrMissing ~ getTableType[db;tname];
-        '"addMissingCols is only applicable to partitioned tables"];
-    add1MissingCols[;goodTdir] peach checkTablePathsExist buildTablePaths[db;tname] except goodTdir;
+        fail[`ETABLETYPE] "addMissingCols is only applicable to partitioned tables"];
+    tdirs: byPartition checkTablePathsExist buildTablePaths[db;tname] except goodTdir;
+    check1MissingCols[goodTdir] each tdirs;
+    tdirs where latestLast[add1MissingCols[goodTdir]; tdirs]
  };
 
 
@@ -276,16 +435,133 @@ addMissingCols:{[db:getFSym;tname:`s;goodTdir:getFSym]
 listCols:{[db:getFSym;tname:`s]
     t: getTableType[db;tname];
     if[t ~`flat; :cols get db, tname];
-    getColNames $[t ~ `splayed; .Q.dd[db;tname];
-        checkTablePathsExist .Q.dd[db; (last c where (c:key db) like "[0-9]*"), tname]]
+    getColNames $[t ~ `splayed; .Q.dd[db;tname]; last checkTablePathsExist enlist last byPartition buildTablePaths[db;tname]]
   };
+
+// @brief Preflight an operation without changing anything: list the paths it would change, in execution order,
+// and the conflicts that would make it fail.
+// @param op symbol Name of the function: addTab, delTab, renameTab, copyTab, reorderCols, addCol, delCol, renameCol,
+//      copyCol, fnCol, castCol, setAttr, rmAttr or addMissingCols.
+// @param args list The parameters you would pass to that function.
+// @return table One row per table path with columns step (execution order), path, action, status
+//      (`ok, `warning or `conflict) and detail. For a conflict, detail is the error the operation would signal.
+//      A warning is a problem of the table that the operation does not check, for example column files that .d does not list.
+plan:{[op:`s;args]
+    args,:();
+    if[not op in planOps; fail[`EARGS] "Unknown operation ", string op];
+    ar: planArity op;
+    if[not count[args] within ar; :planFail "EARGS: Wrong number of parameters for ", string op];
+    db: getFSym args 0;
+    tname: args 1;
+    t: getTableType[db;tname];
+    path: .Q.dd[db;tname];
+    di: $[op ~ `rmAttr; 3; op in `fnCol`castCol`setAttr; 4; 0N];
+    dates: $[(not null di) and di<count args; enlist args di; ()];
+    top: $[op ~ `addTab; args[3] in `flat`splayed; not t ~ `partOrMissing];
+    g: planGlobal[op;args;t;count dates];
+    if[count g; :planFail g];
+    tdirs: $[top; enlist path; .[buildTablePaths;(db;tname),dates;{x}]];
+    if[10h ~ type tdirs; :planFail tdirs];
+    if[0=count tdirs; :planFail "ENOTFOUND: No partitions found for table ", string tname];
+    if[op ~ `addMissingCols;
+        tdirs: tdirs except getFSym args 2;
+        if[0=count tdirs; :planTable enlist (1;getFSym args 2;"nothing to do: the reference is the only partition";`ok;"")]];
+    if[not top; tdirs: $[op in `delTab`delCol; reverse; ::] byPartition tdirs];
+    r: {[op;args;t;tdir] @[planChk[op;args;t;];tdir;{("conflict";"ERROR: ",x)}]}[op;args;t] each tdirs;
+    act: $[op ~ `addTab; $[`flat ~ args 3; "write the file"; planAction op];
+        top and `flat ~ t; $[op ~ `delTab; "delete the file"; op in `renameTab`copyTab; planAction op; "rewrite the file"];
+        planAction op];
+    planTable flip (1+til count tdirs; tdirs; count[tdirs]#enlist act; `$first each r; last each r)
+ };
+
+planOps: `addTab`delTab`renameTab`copyTab`reorderCols`addCol`delCol`renameCol`copyCol`fnCol`castCol`setAttr`rmAttr`addMissingCols;
+planArity: planOps!(4 5;2 2;3 3;3 3;3 3;4 5;3 3;4 4;4 4;4 5;4 5;4 5;3 4;3 3);
+planAction: planOps!(
+    "write the new table, then move it into place";
+    "move to the trash, then delete";
+    "rename the table directory";
+    "copy to a staging directory, then move into place";
+    "replace .d";
+    "write the column file(s), then replace .d";
+    "remove the column from .d, then delete its column file(s)";
+    "link the new name, rename in .d, delete the old name";
+    "copy the column file(s), then replace .d";
+    "rewrite the column file"; "rewrite the column file"; "rewrite the column file"; "rewrite the column file";
+    "write the missing column files, then replace .d");
+
+planTable:{[rows] flip `step`path`action`status`detail!flip rows};
+planFail:{[msg] planTable enlist (1;`;"check parameters";`conflict;msg)};
+
+// @brief Conflicts of an operation that do not depend on the table directory.
+// Parameter and table type checks that the operation makes before it looks at the table.
+planGlobal:{[op;args;t;nd]
+    if[nd and not t ~ `partOrMissing; :"ETABLETYPE: A date selector only applies to partitioned tables"];
+    if[(op ~ `addMissingCols) and not t ~ `partOrMissing; :"ETABLETYPE: addMissingCols is only applicable to partitioned tables"];
+    if[op ~ `addTab;
+        if[not isValidName args 1; :"ENAME: Invalid name: ", string args 1];
+        if[not args[3] in `flat`splayed`partitioned; :"ETABLETYPE: Table type must be flat, splayed or partitioned, not ", string args 3]];
+    if[op in `renameTab`copyTab`addCol; n: args 2];
+    if[op in `renameCol`copyCol; n: args 3];
+    if[op in `renameTab`copyTab`renameCol`copyCol`addCol;
+        if[not isValidName n; :"ENAME: Invalid name: ", string n]];
+    if[op in `renameTab`copyTab;
+        if[args[1] ~ args 2; :"ESAME: Target table name must be different from source table name"]];
+    if[op in `renameCol`copyCol;
+        if[args[2] ~ args 3; :"ESAME: New column name must be different from old column name"]];
+    ""
+ };
+
+// @brief Conflicts of an operation in one table directory, found with the same checks as the operation.
+// @return list (status string; detail string). Status is "ok", "warning" or "conflict".
+planChk:{[op;args;t;tdir]
+    exists: not ()~key tdir;
+    if[op ~ `addTab;
+        e: .[{[a;b;c] addTabPaths[a;b;c]; ""}; (getFSym args 0; args 1; args 3); {x}];
+        :$[count e; ("conflict";e); ("ok";"")]];
+    if[not exists; :("conflict"; "ENOTFOUND: kdb+ object not found at: ", 1_string tdir)];
+    if[op in `renameTab`copyTab;
+        n: sibling[args 2;tdir];
+        :$[not ()~key n; ("conflict"; "EEXIST: kdb+ object found at: ", 1_string n); ("ok";"")]];
+    if[op ~ `delTab; :("ok";"")];
+    flat: `flat ~ t;
+    h: $[flat; ""; @[{check1ColFiles x; ""}; tdir; {x}]];
+    r: planChkCols[op;args;flat;tdir];
+    $[count r; ("conflict";r); count h; ("warning";h); ("ok"; planNote[op;args;flat;tdir])]
+ };
+
+planChkCols:{[op;args;flat;tdir]
+    if[op ~ `addMissingCols;
+        e: @[{check1MissingCols[x;y]; ""}[getFSym args 2]; tdir; {x}];
+        if[count e; :e]];
+    if[(not flat) and op in `addCol`delCol`renameCol`copyCol`reorderCols;
+        e: @[{checkTablePathsExist enlist .Q.dd[x;`.d]; ""}; tdir; {x}];
+        if[count e; :e]];
+    c: $[flat; cols get tdir; @[{get x,`.d}; tdir; {`$()}]];
+    has: {[flat;tdir;c;k] $[flat; k in c; k in key tdir]}[flat;tdir;c];
+    if[op in `fnCol`castCol`setAttr`rmAttr`delCol`renameCol`copyCol;
+        k: args 2;
+        if[not has k; :"ENOTFOUND: Column ", string[k], " does not exist in ", 1_string tdir];
+        if[(op ~ `delCol) and 1=count c; :"ELASTCOL: Cannot delete the only column ", string[k], " of ", 1_string tdir];
+        if[op in `renameCol`copyCol;
+            if[has args 3; :"EEXIST: Column ", string[args 3], " exists in ", 1_string tdir]]];
+    if[op ~ `addCol;
+        if[has args 2; :"EEXIST: Column ", string[args 2], " already exists in ", 1_string tdir]];
+    if[op ~ `reorderCols; :@[{verifyReorderCols[x;y]; ""}[(),args 2]; c; {x}]];
+    ""
+ };
+
+planNote:{[op;args;flat;tdir]
+    if[op ~ `addMissingCols; m: getColNames[getFSym args 2] except getColNames tdir; :$[count m; "adds ", "," sv string m; "nothing to add"]];
+    ""
+ };
 
 export:([
     checkTabExistence; checkColFiles; checkDotDEquality;
     addTab; delTab; renameTab; copyTab; reorderCols;
     addCol; delCol; renameCol; copyCol;
     fnCol; castCol; setAttr; rmAttr;
-    addMissingCols; listCols
+    addMissingCols; listCols;
+    plan; setLogger; getLogger
  ]);
 
 getTableType:{[db:getFSym;tname:`s]
@@ -307,14 +583,14 @@ check1ColFiles:{[tdir:`s]
     l1: get tdir, `.d;
     l2: (key tdir) except `.d;
     missing: l1 except l2;
-    if[count missing; '"Missing column file(s): ","," sv string missing];
+    if[count missing; fail[`ECOLFILES] "Missing column file(s): ","," sv string missing];
 
     unknown: l2 except l1;
     notlistcol: unknown where not unknown like "*#";
-    if[count notlistcol; '"Unknown column file(s): ","," sv string notlistcol];
+    if[count notlistcol; fail[`ECOLFILES] "Unknown column file(s): ","," sv string notlistcol];
     listcol: unknown where unknown like "*#";
     unknown: (`$-1_' string listcol) except l1;
-    if[count unknown; '"Unknown column file(s): ","," sv string unknown]
+    if[count unknown; fail[`ECOLFILES] "Unknown column file(s): ","," sv string unknown]
  }
 
 // @brief Check whether a given name is valid (adheres to proper naming rules).
@@ -324,17 +600,25 @@ isValidName:{[name:`s] (name=.Q.id name) and not name in .Q.res,key`.q};
 
 // @brief Check whether a given name is valid (adheres to proper naming rules). Signal error if not.
 // @param name symbol Name to validate.
-getName:{[name:`s] if[not isValidName name; '"Invalid name: ",string name];name};
+getName:{[name:`s] if[not isValidName name; fail[`ENAME] "Invalid name: ",string name];name};
 
-checkPathsCommon:{[paths; check; str]
+checkPathsCommon:{[code; paths; check; str]
     missing: ((), paths) where (check key@) each (), paths;
-    if[count missing; '"kdb+ object", str," found at: ",", " sv 1_' string missing];
+    if[count missing; fail[code] "kdb+ object", str," found at: ",", " sv 1_' string missing];
     paths};
 
-checkTablePathsExist:checkPathsCommon[;{0=count x};" not"];
-checkTablePathsNotExist:checkPathsCommon[;{0<count x};""];
-checkColPathExist: {[colName] checkPathsCommon[; not in[colName;]@; " ", string[colName], " not"]}
-checkColPathNotExist:  {[colName] checkPathsCommon[;colName in; " ",string colName]}
+checkTablePathsExist:checkPathsCommon[`ENOTFOUND;;{0=count x};" not"];
+checkTablePathsNotExist:checkPathsCommon[`EEXIST;;{not ()~x};""];
+checkColPathExist: {[colName] checkPathsCommon[`ENOTFOUND;; not in[colName;]@; " ", string[colName], " not"]}
+checkColPathNotExist:  {[colName] checkPathsCommon[`EEXIST;;colName in; " ",string colName]}
+
+// @brief Signal an error if a column file exists in a table directory.
+// @param cname symbol Column name.
+// @param tdir fileSymbol Table directory.
+checkColNotInDir:{[cname:`s;tdir:`s]
+    if[cname in key tdir;
+        fail[`EEXIST] "Column ", (string cname), " exists in ", 1_string tdir];
+ };
 
 // @brief Build all paths to a table within a database.
 // @param db fileSymbol Path to database root.
@@ -342,15 +626,57 @@ checkColPathNotExist:  {[colName] checkPathsCommon[;colName in; " ",string colNa
 // @param dates date[] Optional: list of dates to restrict to.
 // @return fileSymbols List of paths to table within database.
 buildTablePaths:('[{[p]
-    if[not count[p] in 2 3; '"two or three parameters must be passed to buildTablePaths"];
+    r: buildTablePaths1 . p;
+    if[0=count r; fail[`ENOTFOUND] "No partitions found for table ", string[p 1], " in ", 1_string first p];
+    r};enlist]);
+/ entries of par.txt that are not absolute are relative to the database root
+segmentPath:{[db;s] hsym `$$["/"=first s; s; (1_string db),"/",s]};
+buildTablePaths1:('[{[p]
+    if[not count[p] in 2 3; fail[`EARGS] "two or three parameters must be passed to buildTablePaths"];
     (db:`s;tname:`s): 2#p;
     if[0=count files:key db; :`$()];
-    if[any files like "par.txt"; :raze (.z.s[;tname] hsym@) each `$read0 .Q.dd[db;`par.txt]];
+    if[any files like "par.txt"; :raze {buildTablePaths1 . x} each (segmentPath[db;] each segs where 0<count each segs: read0 .Q.dd[db;`par.txt]) ,\: 1_p];
     files@:where files like "[0-9]*";
     files@:where not files like "*$"; / ignore directories ending with $
     if[3=count p; files: files inter `$string p 2];
     (.Q.dd[db;] ,[;tname]@) each files
  };enlist]);
+
+// @brief Sort table directories by partition, most recent partition last.
+// @param tdirs fileSymbols Table directories.
+// @return fileSymbols Sorted table directories.
+byPartition:{[tdirs]
+    pnames: string {last ` vs first ` vs x} each tdirs;
+    tdirs iasc $[all pnames like "*.*"; pnames; "J"$pnames]
+ };
+
+// @brief Apply an addition to table directories, the most recent partition last.
+// @param fn function Unary function applied to each table directory.
+// @param tdirs fileSymbols Table directories.
+// @return list Results of fn, in the order of byPartition tdirs.
+latestLast:{[fn;tdirs]
+    tdirs: byPartition tdirs;
+    / separate statements: q evaluates right to left, a single expression would run the last partition first
+    r: fn peach -1_tdirs;
+    r, $[count tdirs; enlist fn last tdirs; ()]
+ };
+
+// @brief Apply a removal to table directories, the most recent partition first.
+// @param fn function Unary function applied to each table directory.
+// @param tdirs fileSymbols Table directories.
+// @return list Results of fn, in the order of byPartition tdirs.
+latestFirst:{[fn;tdirs]
+    tdirs: reverse byPartition tdirs;
+    r: $[count tdirs; enlist fn first tdirs; ()];
+    reverse r, fn peach 1_tdirs
+ };
+
+// @brief Path of a table with another name in the same directory.
+// @param name symbol Table name.
+// @param tdir fileSymbol Table directory or file.
+sibling:{[name;tdir] .Q.dd[first ` vs tdir;name]};
+
+isWindows:.z.o in`w32`w64;
 
 // @brief Convert a file path to a correctly formatted OS string.
 // @param path fileSymbol File path to convert.
@@ -358,131 +684,284 @@ buildTablePaths:('[{[p]
 convertPath:{[path:`s]
     path:string path;
     if[isWindows; path[where"/"=path]:"\\"];
-    .Q.s1 (":"=first path)_ path
+    (":"=first path)_ path
  };
 
-// @brief Copy a source file to a destination file.
+// @brief Check the result of an os module file system function. Signal an error on failure.
+// @param msg string Error message prefix.
+// @param r list Result of an os module file system function.
+// @return list Payload of the result.
+osCheck:{[msg;r] if[`err ~ first r; fail[r 1] msg,": ",last r]; 1_r};
+
+// @brief Run a command without a shell. Signal an error if it fails.
+// @param cmd strings Program name and its parameters.
+runCmd:{[cmd]
+    r: os.proc.start[cmd;([stdin:`discard;stdout:`discard;stderr:`text])];
+    if[0<>r`status; fail[`ECMD] "Command failed: ",(" " sv cmd),": ","\n" sv r`stderr];
+ };
+
+// @brief Check if a file or directory exists.
+// @param path fileSymbol Path.
+// @return boolean
+pathExists:{[path:`s] first osCheck["Cannot check ",1_string path] os.pathexists path};
+
+// @brief Create a directory, including all intervening directories.
+// @param dir fileSymbol Directory to create.
+mkdir:{[dir:`s]
+    / another thread may create a shared parent directory at the same time and make os.mkdir fail with EEXIST
+    r: os.mkdir dir;
+    i: 0;
+    while[(`EEXIST ~ r 1) and (i<3) and not pathExists dir; r: os.mkdir dir; i+: 1];
+    osCheck["Cannot create directory ",1_string dir] r;
+ };
+
+// Maximum number of bytes read into memory at a time when copying a file.
+copyChunk:67108864;
+
+// @brief Copy the bytes of a file.
+// os.read returns the stored bytes, not the decompressed data that read1 returns, so the copy keeps the compression of the file.
 // @param src fileSymbol File to copy.
 // @param dst fileSymbol Location to copy to.
-copy:{[src:`s;dst:`s] system $[isWindows; "xcopy /v /z /E /I "; "cp -r "]," " sv convertPath each src,dst;};
+copyFile:{[src:`s;dst:`s]
+    n: first osCheck["Cannot get size of ",1_string src] os.fsize src;
+    h: hopen dst;
+    @[{[h;src;n] o:0; while[o<n; h os.read[src;o;m:copyChunk&n-o]; o+:m]}[h;src]; n; {[h;e] hclose h; 'e}[h]];
+    hclose h;
+ };
 
+// @brief Copy a source file or directory to a destination that does not exist.
+// @param src fileSymbol File or directory to copy.
+// @param dst fileSymbol Location to copy to.
+copy:{[src:`s;dst:`s]
+    if[pathExists dst; fail[`EEXIST] "Cannot copy ", (1_string src), " to ", (1_string dst), ": destination exists"];
+    if[()~k: key src; fail[`ENOTFOUND] "Cannot copy ", (1_string src), ": kdb+ object not found"];
+    $[src ~ k;
+        copyFile[src;dst];
+        [mkdir dst; .z.s'[.Q.dd[src;] each k; .Q.dd[dst;] each k]]];
+    logDebug "Copied ", (1_string src), " to ", 1_string dst;
+ };
+
+// @brief Move a source file or directory to a destination that does not exist.
+// @param src fileSymbol File or directory to move.
+// @param dst fileSymbol Location to move to.
+rename:{[src:`s;dst:`s]
+    if[pathExists dst; fail[`EEXIST] "Cannot move ", (1_string src), " to ", (1_string dst), ": destination exists"];
+    runCmd $[isWindows; ("cmd";"/c";"move"); enlist "mv"],convertPath each src,dst;
+    logDebug "Moved ", (1_string src), " to ", 1_string dst;
+ };
+
+// @brief Create a hard link.
+// @param src fileSymbol Existing file.
+// @param dst fileSymbol New name of the file.
+link:{[src:`s;dst:`s]
+    osCheck["Cannot link ", (1_string dst), " to ", 1_string src] os.mkhlink[src;dst];
+    logDebug "Linked ", (1_string dst), " to ", 1_string src;
+ };
+
+// @brief Recursively delete a file or directory. Symbolic links are deleted, not followed.
+// @param path fileSymbol File or directory to delete.
+rmrf:{[path:`s]
+    if[not first osCheck["Cannot check ",1_string path] os.islink path;
+        if[not path ~ f:key path; .z.s each .Q.dd[path;] each f]];
+    hdel path;
+ };
+
+// @brief Generate a unique name for the staging and trash directories of a single call.
+newRunId:{[] `$(string .z.p) except ".:"};
+
+// @brief Path of a table directory inside the staging or trash area.
+// The area is a $-suffixed directory in the root of the database (or segment) that holds the table,
+// so the loader ignores it and a move to or from it stays on one filesystem.
+// @param area symbol `staging or `trash.
+// @param id symbol Run identifier.
+// @param part boolean 1b if tdir is in a partition.
+// @param tdir fileSymbol Table directory.
+// @return fileSymbol Path in the area.
+auxPath:{[area;id;part;tdir]
+    (parent;tname): ` vs tdir;
+    areaDir: `$"dbmaint.",string[area],"$";
+    if[not part; :.Q.dd[parent;(areaDir;id;tname)]];
+    (base;partition): ` vs parent;
+    .Q.dd[base;(areaDir;id;partition;tname)]
+ };
+
+// @brief Remove the run directories that hold the given staging or trash paths, and the area if it became empty.
+// @param paths fileSymbols Paths in the area, created by auxPath.
+// @param part boolean 1b if the paths are of tables in partitions.
+removeAux:{[paths;part]
+    runDirs: distinct {[n;p] n {first ` vs x}/ p}[1+part] each paths;
+    {if[pathExists x; rmrf x]; if[0=count key a:first ` vs x; hdel a]} each runDirs;
+ };
 
 // @brief Get all column names from a splayed table.
 // @param tdir fileSymbol Table directory.
 // @return symbols Column names (empty if tdir does not exist).
 getColNames:{[tdir:`s] $[count key .Q.dd[tdir;`.d]; get tdir,`.d; `$()]};
 
-isWindows:.z.o in`w32`w64;
-
-// @brief Copy a source file to a destination file.
-// @param src fileSymbol File to copy.
-// @param dst fileSymbol Location to copy to.
-rename:{[src:`s;dst:`s] system $[isWindows; "move "; "mv "]," " sv convertPath each src,dst;};
-
 getCompParam:{[path:`s]
     compstat: -21!path;
     $[count compstat; compstat `logicalBlockSize`algorithm`zipLevel; 0 0 0i]
  };
 
-// @param Add a single new table.
-// @param tdir fileSymbol New table directory.
-// @param db fileSymbol Path to database root.
-// @param domain symbol Sym file (domain) name.
-// @param data table New table data.
-// @param compparam int[]|dict Compression parameter passed to `set`
-add1Tab:{[tdir:`s;db:`s;domain:`s;data;compparam]
-    (.Q.dd[tdir;`], $[99h ~ type compparam;enlist;] compparam) set .Q.ens[db;data;domain];
+// @brief Replace the column order file (.d) of a table directory.
+// @param tdir fileSymbol Table directory.
+// @param colNames symbols Column names.
+setDotD:{[tdir:`s;colNames]
+    .Q.dd[tdir;`.d] set (),colNames;
+    logDebug "Wrote ", 1_string .Q.dd[tdir;`.d];
  };
 
+// @brief Column files of a column in a table directory, including the # and ## files of nested columns.
+// @param tdir fileSymbol Table directory.
+// @param cname symbol Column name.
+// @return symbols Names of the existing column files.
+colFiles:{[tdir:`s;cname:`s] f where (f:cname,`$string[cname],/:("#";"##")) in key tdir};
 
-// @brief Delete a table directory and its contents.
+// @param Add a single new table.
+// The table is written to the staging area and moved into place in one rename.
+// @param part boolean 1b if tdir is in a partition.
+// @param id symbol Run identifier.
+// @param compparam int[]|dict Compression parameter passed to `set`
+// @param data table New table data, enumerated.
+// @param tdir fileSymbol New table directory.
+add1Tab:{[part;id;compparam;data;tdir:`s]
+    logInfo "Processing ", 1_string tdir;
+    stage: auxPath[`staging;id;part;tdir];
+    (.Q.dd[stage;`], $[99h ~ type compparam;enlist;] compparam) set data;
+    rename[stage;tdir];
+    logInfo "Added table ", 1_string tdir;
+ };
+
+// @brief Move a table directory to the trash area.
+// @param part boolean 1b if tdir is in a partition.
+// @param id symbol Run identifier.
 // @param tdir fileSymbol Table directory to delete.
-del1Tab:{[tdir:`s] if[not ()~files:key tdir; (hdel .Q.dd[tdir;]@) each files,`]};
+trash1Tab:{[part;id;tdir:`s]
+    logInfo "Processing ", 1_string tdir;
+    dst: auxPath[`trash;id;part;tdir];
+    mkdir first ` vs dst;
+    rename[tdir;dst];
+    logInfo "Removed table ", 1_string tdir;
+ };
 
+// @brief Rename a table in a single partition.
+// @param new symbol New table name.
+// @param tdir fileSymbol Path to current table within a partition.
+rename1Tab:{[new:`s;tdir:`s]
+    logInfo "Processing ", 1_string tdir;
+    rename[tdir; dst:.Q.dd[first ` vs tdir;new]];
+    logInfo "Renamed ", (1_string tdir), " to ", 1_string dst;
+ };
 
-// @brief Rename a table.
-// @param old fileSymbol Path to current table within a partition.
-// @param new fileSymbol Path to new table within a partition.
-rename1Tab:{[old:`s;new:`s] if[()~key new; rename[old;new]]};
+// @brief Copy a table. The copy is made in the staging area and moved into place in one rename.
+// @param part boolean 1b if src is in a partition.
+// @param id symbol Run identifier.
+// @param dst symbol New table name.
+// @param src fileSymbol Path to the table to copy.
+copy1Tab:{[part;id;dst:`s;src:`s]
+    logInfo "Processing ", 1_string src;
+    tgt: .Q.dd[first ` vs src;dst];
+    stage: auxPath[`staging;id;part;tgt];
+    mkdir first ` vs stage;
+    copy[src;stage];
+    rename[stage;tgt];
+    logInfo "Copied ", (1_string src), " to ", 1_string tgt;
+ };
 
 // @brief Reorder the columns in a single database table.
 // @param tdir fileSymbol Table directory.
 // @param order symbols New ordering of the columns.
 reorder1Cols:{[tdir:`s;order:`S]
+    logInfo "Processing ", 1_string tdir;
     if[not all exists:order in colNames:get tdir,`.d;
-        '"Unknown column(s): ","," sv string order where not exists
+        fail[`ENOTFOUND] "Unknown column(s): ","," sv string order where not exists
     ];
-    @[tdir;`.d;:;order,colNames except order];
+    setDotD[tdir; order,colNames except order];
+    logInfo "Reordered columns of ", 1_string tdir;
  };
 
+// @brief Write a column file filled with a default value.
+// @param tdir fileSymbol Table directory.
+// @param cname symbol Column name.
+// @param len long Number of rows.
+// @param default any Default value of the column.
+// @param compparam int[] Compression parameter for the column.
+writeCol:{[tdir:`s;cname:`s;len:`j;default;compparam:`I]
+    (.Q.dd[tdir;cname], compparam) set len#enlist default;
+    logDebug "Wrote ", 1_string .Q.dd[tdir;cname];
+ };
 
-// @brief Add a column to a splayed table.
+// @brief Add a column to a splayed table. The column file is written before .d lists it.
 // @param tdir fileSymbol Table directory.
 // @param cname symbol Column name.
 // @param default any Default value of the column.
 // @param compparam int[] Compression parameter for the column.
 add1Col:{[tdir:`s;cname:`s;default;compparam:`I]
-    len:count get tdir,first get tdir,`.d;
-    (.Q.dd[tdir;cname], compparam) set len#enlist default;
-    @[tdir;`.d;,;cname]
+    logInfo "Processing ", 1_string tdir;
+    colNames: get tdir,`.d;
+    writeCol[tdir;cname;count get tdir,first colNames;default;compparam];
+    setDotD[tdir; colNames,cname];
+    logInfo "Added column ", string[cname], " to ", 1_string tdir;
  };
 
-// @brief Delete a column from a database table.
-// @param tdir fileSymbol Table directory.
+// @brief Delete the files of a column from a table directory, including the # and ## files of nested columns.
 // @param cname symbol Name of column to be deleted.
-del1Col:{[tdir:`s;cname:`s]
-    hdel .Q.dd[tdir;cname];
-    if[(hname:`$string[cname],"#") in key tdir; hdel .Q.dd[tdir;hname]];
-    if[(hname:`$string[cname],"##") in key tdir; hdel .Q.dd[tdir;hname]];
-    @[tdir;`.d;:;get[tdir,`.d] except cname]
+// @param tdir fileSymbol Table directory.
+del1ColFiles:{[cname:`s;tdir:`s]
+    {[tdir;f] hdel .Q.dd[tdir;f]; logDebug "Deleted ", 1_string .Q.dd[tdir;f]}[tdir] each colFiles[tdir;cname];
+    logInfo "Deleted column files of ", string[cname], " in ", 1_string tdir;
  };
 
-// @brief Rename a column in a single database table.
-// @param tdir fileSymbol Table directory.
+// @brief Link the files of a column under a new name in a single table directory.
 // @param old symbol Current column name.
 // @param new symbol New column name.
-rename1Col:{[tdir:`s;old:`s;new:`s]
-    if[new in key tdir;
-        '"Column ", (string new), " exists in ", 1_string tdir];
-    rename . .Q.dd[tdir;] each old,new;
-    if[(hname:`$string[old],"#") in key tdir;
-        rename . .Q.dd[tdir;] each hname,`$string[new],"#"
-    ];
-    if[(hname:`$string[old],"##") in key tdir;
-        rename . .Q.dd[tdir;] each hname,`$string[new],"##"
-    ];
-    colNames: get tdir, `.d;
-    @[tdir;`.d;:;.[colNames;where colNames=old;:;new]]
+// @param tdir fileSymbol Table directory.
+link1Col:{[old:`s;new:`s;tdir:`s]
+    {[tdir;old;new;f]
+        link[.Q.dd[tdir;f]; .Q.dd[tdir;`$string[new],count[string old]_string f]]
+     }[tdir;old;new] each colFiles[tdir;old];
+    logInfo "Linked ", string[new], " to ", string[old], " in ", 1_string tdir;
  };
 
 // @brief Copy the data from an existing column in a table to a new column.
+// The column files are copied before .d lists the new column.
 // @param tdir fileSymbol Table directory.
 // @param srcCol symbol Column name whose data will be copied.
 // @param dstCol symbol New column name that will be created.
 copy1Col:{[tdir:`s;srcCol:`s;dstCol:`s]
-    if[dstCol in key tdir;
-        '"Column ", (string dstCol), " exists in ", 1_string tdir];
-    copy . .Q.dd[tdir;] each srcCol,dstCol;
-    if[(hname:`$string[srcCol],"#") in key tdir;
-        copy . .Q.dd[tdir;] each hname,`$string[dstCol],"#"
-    ];
-    if[(hname:`$string[srcCol],"##") in key tdir;
-        copy . .Q.dd[tdir;] each hname,`$string[dstCol],"##"
-    ];
-    @[tdir;`.d;,;dstCol]
+    logInfo "Processing ", 1_string tdir;
+    {[tdir;srcCol;dstCol;f]
+        copy[.Q.dd[tdir;f]; .Q.dd[tdir;`$string[dstCol],count[string srcCol]_string f]]
+     }[tdir;srcCol;dstCol] each colFiles[tdir;srcCol];
+    setDotD[tdir; get[tdir,`.d],dstCol];
+    logInfo "Copied column ", string[srcCol], " to ", string[dstCol], " in ", 1_string tdir;
  };
 
+
+// @brief Signal an error if the result of a function is not a list with the count of the column.
+// @param newVal any Result of the function.
+// @param n long Count of the column.
+// @param cname symbol Column name.
+// @param loc string Table the column is in.
+checkFnResult:{[newVal;n;cname;loc]
+    if[not (type newVal) within 0 97; fail[`ELENGTH] "Function result for column ", string[cname], " in ", loc, " must be a list of ", string[n], " items"];
+    if[n<>count newVal; fail[`ELENGTH] "Function result for column ", string[cname], " in ", loc, " must be a list of ", string[n], " items"];
+ };
 
 // @brief Apply a function to a single database table.
 // @param tdir fileSymbol Table directory.
 // @param cname symbol Column name.
 // @param fn function Unary function to apply to the column.
+// @return boolean 1b if the column was rewritten, 0b if fn did not change it.
 fn1Col:{[tdir:`s;cname:`s;fn]
+    logInfo "Processing ", 1_string tdir;
     oldAttr:attr oldVal:get tdir,cname;
     newAttr:attr newVal:fn oldVal;
-    if[$[oldAttr~newAttr;not oldVal~newVal;1b];
-        (.Q.dd[tdir;cname], getCompParam[.Q.dd[tdir;cname]]) set newVal;
-    ]
+    checkFnResult[newVal; count oldVal; cname; 1_string tdir];
+    if[not $[oldAttr~newAttr;not oldVal~newVal;1b]; :0b];
+    (.Q.dd[tdir;cname], getCompParam[.Q.dd[tdir;cname]]) set newVal;
+    logInfo "Updated column ", string[cname], " in ", 1_string tdir;
+    1b
  };
 
 
@@ -491,21 +970,53 @@ fn1Col:{[tdir:`s;cname:`s;fn]
 // @param new New ordering of the columns.
 // @param current Current column names of the table.
 verifyReorderCols:{[new:`S; current:`S]
-    if[current ~ new; '"New column order is the same as current order"];
+    if[count[new] <> count distinct new; fail[`EDUP] "Duplicate column(s): ", "," sv string where 1<count each group new];
+    if[current ~ new; fail[`ESAME] "New column order is the same as current order"];
     if[not all exists:new in current;
-        '"Unknown column(s): ","," sv string new where not exists];
+        fail[`ENOTFOUND] "Unknown column(s): ","," sv string new where not exists];
  };
 
+// @brief Null value of a column: a typed null for a simple column, an empty item for a nested column.
+// @param c any Column data.
+nullOf:{[c] $[0>type first c; first 0#c; 0#first c]};
 
-// @brief Add missing columns to a single database table
-// @param tdir fileSymbol Table directory.
+// @brief Signal an error if a table directory has no .d, before anything is written.
+// @param tdirs fileSymbols Table directories.
+checkDotDExist:{[tdirs] checkTablePathsExist .Q.dd[;`.d] each tdirs; tdirs};
+
+// @brief Signal an error if missing columns cannot be added to a table directory safely:
+// .d must exist, the reference must have the files of the missing columns, and no file of a missing column may exist, because it would be overwritten with nulls.
 // @param goodTdir fileSymbol Path of a table directory which has no missing columns.
-add1MissingCols:{[tdir:`s;goodTdir:`s]
-    goodCols:getColNames goodTdir;
-    if[count missing:goodCols except getColNames tdir;
-        {[d;g;c]
-            add1Col[d;c;1#0#get g,c;getCompParam[.Q.dd[g;c]]]
-        }[tdir;goodTdir;] each missing;
-        reorder1Cols[tdir;goodCols]
-    ]
+// @param tdir fileSymbol Table directory.
+check1MissingCols:{[goodTdir:`s;tdir:`s]
+    ds: .Q.dd[;`.d] each (goodTdir;tdir);
+    nod: ds where {()~key x} each ds;
+    if[count nod; fail[`ENOTFOUND] "kdb+ object not found at: ", 1_string first nod];
+    missing: (get goodTdir,`.d) except get tdir,`.d;
+    lost: missing where not missing in key goodTdir;
+    if[count lost; fail[`ENOTFOUND] "Column file(s) listed in .d are missing from the reference: ", ("," sv string lost), " in ", 1_string goodTdir];
+    first1: first get tdir,`.d;
+    if[count[missing] and not first1 in key tdir; fail[`ENOTFOUND] "Column file ", string[first1], " listed in .d is missing from ", 1_string tdir];
+    found: raze colFiles[tdir;] each missing;
+    if[count found; fail[`EEXIST] "Column file(s) not listed in .d, would be overwritten: ", ("," sv string found), " in ", 1_string tdir];
+ };
+
+// @brief Add missing columns to a single database table.
+// All missing column files are written before .d is replaced.
+// @return boolean 1b if any column was added.
+// @param goodTdir fileSymbol Path of a table directory which has no missing columns.
+// @param tdir fileSymbol Table directory.
+add1MissingCols:{[goodTdir:`s;tdir:`s]
+    logInfo "Processing ", 1_string tdir;
+    goodCols: getColNames goodTdir;
+    colNames: getColNames tdir;
+    if[count missing: goodCols except colNames;
+        len: count get tdir,first colNames;
+        {[tdir;goodTdir;len;c]
+            writeCol[tdir;c;len;nullOf get goodTdir,c;getCompParam[.Q.dd[goodTdir;c]]]
+        }[tdir;goodTdir;len] each missing;
+        setDotD[tdir; goodCols,colNames except goodCols];
+        logInfo "Added column(s) ", (", " sv string missing), " to ", 1_string tdir
+    ];
+    0<count missing
  };

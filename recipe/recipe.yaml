@@ -31,6 +31,7 @@ about:
 requirements:
   run:
     - q-kx-datagen
+    - q-kx-log
 
 tests:
   - script:
