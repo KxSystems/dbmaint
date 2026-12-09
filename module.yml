@@ -1,7 +1,7 @@
 name: q-kx-dbmaint
 description: >-
   This module provides functions for making changes in a persisted kdb+ database.
-homepage: https://github.com/KxSystems/dbmaint
+homepage: https://code.kx.com/kdb-x/modules/dbmaint/overview.html
 namespace: kx.dbmaint
 
 source:

@@ -19,7 +19,7 @@ build:
     - cp dbmaint.q $PREFIX/lib/q/mod/kx/
 
 about:
-  homepage: https://github.com/KxSystems/kx-dbmaint
+  homepage: https://code.kx.com/kdb-x/modules/dbmaint/overview.html
   repository: https://github.com/KxSystems/kx-dbmaint
   license: Apache-2.0
   license_file: LICENSE
