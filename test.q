@@ -66,6 +66,32 @@ kxlog: use`kx.log;
     read0 .dbt.logFile
  };
 
+// @brief Write sym files to the database root and run a function with them defined as enumeration domains.
+// @param doms dict Sym file names mapped to their symbols.
+// @param f function Function that writes enumerated data.
+.dbt.withDomains:{[doms;f]
+    {.Q.dd[.dbt.db;x] set y}'[key doms; value doms];
+    @[`.;;:;]'[key doms; value doms];
+    r: @[{(1b;x[])}; f; {(0b;x)}];
+    ![`.;();0b;key doms];
+    $[r 0; r 1; 'r 1]
+ };
+
+// @brief Generate a database with columns enumerated against the sym files dom1, dom2 and the missing dom3,
+// nested enumerated columns, and a foreign key to the keyed table kt.
+.dbt.initDomains:{[]
+    .dbt.rmrf .dbt.db;
+    .dbt.withDomains[`dom1`dom2!(`a`b`c`d;`p`q`r`s)] {
+        .Q.dd[.dbt.db;`kt] set kt:: ([k: `x`y] v: 1 2);
+        .Q.dd[.dbt.db;`ref`] set ([] s: `dom1$`c`c; v: 1 2);
+        .Q.dd[.dbt.db;`fl] set ([] s: `dom2$`p`p; f: `kt$`x`y);
+        .Q.dd[.dbt.db;`2026.01.01`t`] set ([] s: `dom1$`a`a; n: (`dom2$`q`r; `dom2$()); m: (`dom1$enlist`b; `dom2$enlist`p));
+        .Q.dd[.dbt.db;`2026.01.02`t`] set ([] s: `dom1$`a`b; n: (`dom2$enlist`q; `dom2$`q`q); m: (`dom1$`a`b; `dom1$()));
+        dom3:: enlist `z;
+        .Q.dd[.dbt.db;`2026.01.01`u`] set ([] s: `dom3$enlist`z);
+        delete kt, dom3 from `.};
+ };
+
 t.setDefaults ([verbose: 0b]);
 
 
@@ -141,6 +167,49 @@ t.assertError[{
   ([name: "mismatching .d file"])]
 
 
+t.feature`flatEnums
+t.before[{.dbt.init`flat}]
+t.assertTrue[{.dbt.m.checkFlatEnums .dbt.db}; ([name: "flat master table of symbols"])]
+t.assertMatch[{.dbt.m.fixFlatEnums .dbt.db}; `$(); ([name: "nothing to fix"])]
+
+// Flat tables enumerated against sym and d2, with a foreign key to kt, a keyed table, a nested column and compression.
+t.before[{
+    .dbt.rmrf .dbt.db;
+    .dbt.withDomains[`sym`d2`kt!(`a`b`c; `p`q; ([k: `x`y] v: 1 2))] {
+        .Q.dd[.dbt.db;`plain] set ([] s: `a`b; v: 1 2);
+        .Q.dd[.dbt.db;`simple] set ([] s: `sym$`a`c; v: 1 2);
+        .Q.dd[.dbt.db;`keyed] set ([s: `sym$`b`a] n: (`d2$`p`q; `d2$()); f: `kt$`x`y);
+        .Q.dd[.dbt.db;`fk] set ([] f: `kt$`x`y);
+        (.Q.dd[.dbt.db;`comp];17;2;6) set ([] s: `sym!0 1 0N);
+        .Q.dd[.dbt.db;`sp`] set ([] s: `sym$`a`b)};
+    .dbt.fk: read1 .Q.dd[.dbt.db;`fk];
+    .dbt.plain: read1 .Q.dd[.dbt.db;`plain]}]
+
+t.assertTrue[{.dbt.errPrefix[{.dbt.m.checkFlatEnums .dbt.db};
+    "EFLATENUM: Enumerated column(s) in flat table(s), fix with fixFlatEnums: comp.s, keyed.s, keyed.n, simple.s"]};
+  ([name: "enumerated columns are listed, foreign keys and splayed tables are not"])]
+t.assertMatch[{.dbt.m.fixFlatEnums .dbt.db}; .Q.dd[.dbt.db;] each `comp`keyed`simple; ([name: "fix returns the rewritten tables"])]
+t.assertTrue[{.dbt.m.checkFlatEnums .dbt.db}; ([name: "check passes after the fix"])]
+t.assertMatch[{get .Q.dd[.dbt.db;`simple]}; ([] s: `a`c; v: 1 2); ([name: "simple column"])]
+t.assertMatch[{t: get .Q.dd[.dbt.db;`keyed]; (keys t; key[t]`s; value[t]`n; type value[t]`f; key value[t]`f)};
+  (enlist `s; `b`a; (`p`q; `symbol$()); 20h; `kt);
+  ([name: "keys and nested column, the foreign key is kept"])]
+t.assertMatch[{(get .Q.dd[.dbt.db;`comp]; (-21!.Q.dd[.dbt.db;`comp])`algorithm)}; (([] s: `a`b`); 2i); ([name: "null enumeration and compression"])]
+t.assertMatch[{(read1 .Q.dd[.dbt.db;`fk]; read1 .Q.dd[.dbt.db;`plain])}; (.dbt.fk; .dbt.plain); ([name: "other flat tables are not rewritten"])]
+t.assertMatch[{type get .Q.dd[.dbt.db;`sp`s]}; 20h; ([name: "splayed tables keep their enumerations"])]
+t.assertMatch[{.dbt.m.fixFlatEnums .dbt.db}; `$(); ([name: "second fix changes nothing"])]
+
+t.before[{
+    .dbt.rmrf .dbt.db;
+    .dbt.withDomains[`sym`dom3!(`a`b; enlist `z)] {
+        .Q.dd[.dbt.db;`t1] set ([] s: `sym$`a`b);
+        .Q.dd[.dbt.db;`t2] set ([] s: `dom3$enlist `z)};
+    hdel .Q.dd[.dbt.db;`dom3];
+    .dbt.t1: read1 .Q.dd[.dbt.db;`t1]}]
+t.assertError[{.dbt.m.fixFlatEnums .dbt.db}; "ENOTFOUND: Sym file(s) not found: dom3"; ([name: "missing sym file"])]
+t.assertMatch[{read1 .Q.dd[.dbt.db;`t1]}; .dbt.t1; ([name: "no table is rewritten if a sym file is missing"])]
+
+
 t.feature`listCols
 t.before[{.dbt.init`flat}]
 
@@ -150,6 +219,72 @@ t.assertError[{.dbt.m.listCols[.dbt.db; `nonExistingTab]};
 t.assertMatch[{.dbt.m.listCols[.dbt.db; `master]}; cols get .Q.dd[.dbt.db;`master]; ([name: "flat table"])]
 t.assertMatch[{.dbt.m.listCols[.dbt.db; `daily]}; get .Q.dd[.dbt.db;`daily`.d]; ([name: "splayed table"])]
 t.assertMatch[{.dbt.m.listCols[.dbt.db; `trade]}; get .Q.dd[.dbt.db;.dbt.end,`trade`.d]; ([name: "partitioned table"])]
+
+
+t.feature`symStats
+t.before[{
+    .dbt.init`flat;
+    .dbt.sym: .Q.dd[.dbt.db;`sym];
+    .dbt.symUsed: count distinct raze {`long$distinct get x} each
+        (raze .dbt.tpaths[`trade] .Q.dd\:/: `sym`ex), enlist .Q.dd[.dbt.db;`daily`sym]}]
+
+t.assertMatch[{.dbt.m.symStats .dbt.db};
+  ([] symfile: enlist `sym; total: count get .dbt.sym; used: .dbt.symUsed; ratio: .dbt.symUsed % count get .dbt.sym);
+  ([name: "symbols of the partitioned and the splayed tables"])]
+t.assertMatch[{.dbt.m.symStats 1_string .dbt.db}; .dbt.m.symStats .dbt.db; ([name: "database root as a string"])]
+t.assertMatch[{
+    n: count get .dbt.sym;
+    .dbt.sym set get[.dbt.sym], `unused1`unused2;
+    (first each .dbt.m.symStats[.dbt.db;`sym]`total`used) - (n;.dbt.symUsed)};
+  2 0;
+  ([name: "symbols that no column refers to are not used"])]
+t.assertMatch[{
+    .Q.dd[.dbt.db;`other] set `x`y;
+    .dbt.m.symStats[.dbt.db;`other`sym]`symfile`used};
+  (`other`sym; 0,.dbt.symUsed);
+  ([name: "requested sym files in the requested order"])]
+t.assertError[{.dbt.m.symStats[.dbt.db;`nope]}; "ENOTFOUND: Sym file(s) not found: nope"; ([name: "requested sym file does not exist"])]
+t.assertError[{.dbt.m.symStats[.dbt.db;`master]}; "ETYPE: Not a sym file: master"; ([name: "requested sym file is a table"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.symStats[.Q.dd[.dbt.db;`nodb]]}; "ENOTFOUND: "]}; ([name: "database does not exist"])]
+
+// Columns enumerated against several sym files, nested enumerations and foreign keys.
+t.feature`symStatsDomains
+t.before[{.dbt.initDomains[]}]
+
+t.assertMatch[{.dbt.m.symStats .dbt.db};
+  ([] symfile: `dom1`dom2`dom3; total: 4 4 0N; used: 3 3 1; ratio: 0.75 0.75 0n);
+  ([name: "every sym file, foreign keys are left out, a missing sym file has null total"])]
+t.assertMatch[{.dbt.m.symStats[.dbt.db;`dom2]}; ([] symfile: enlist `dom2; total: enlist 4; used: enlist 3; ratio: enlist 0.75); ([name: "restricted to a sym file atom"])]
+t.assertError[{.dbt.m.symStats[.dbt.db;`kt`ref]}; "ETYPE: Not a sym file: kt,ref"; ([name: "tables are not sym files"])]
+
+// Null enumerations, enumerations nested deeper than one level, and enumerated atoms in mixed lists.
+t.feature`symStatsNested
+t.before[{
+    .dbt.rmrf .dbt.db;
+    .dbt.withDomains[`dom1`dom2`dom3!(`a`b`c;`p`q`r`s;`x`y)] {
+        .Q.dd[.dbt.db;`nulls`] set ([] s: `dom1!0 1 0N 0N);
+        .Q.dd[.dbt.db;`deep`] set ([] n: (enlist (`dom2$`p`q; `dom2$()); enlist enlist `dom2$enlist`r));
+        .Q.dd[.dbt.db;`mixed`] set ([] x: (`dom3$`x; 1; "x"))}}]
+
+t.assertMatch[{first each .dbt.m.symStats[.dbt.db;`dom1]`used`ratio}; (2; 2%3); ([name: "null enumerations are not used symbols"])]
+t.assertMatch[{first .dbt.m.symStats[.dbt.db;`dom2]`used}; 3; ([name: "enumerations nested two levels deep"])]
+t.assertMatch[{first .dbt.m.symStats[.dbt.db;`dom3]`used}; 1; ([name: "enumerated atoms in a mixed list"])]
+t.assertMatch[{.dbt.m.symStats[.dbt.db]`symfile}; `dom1`dom2`dom3; ([name: "every sym file with nested enumerations is listed"])]
+
+// Sym files of a segmented database are in the database root, the partitions are in the segments.
+t.feature`symStatsSegmented
+t.before[{
+    .dbt.rmrf .dbt.db;
+    .dbt.segs: hsym `$(1_string .dbt.db),/:("_seg1";"_seg2");
+    .dbt.rmrf each .dbt.segs;
+    .dbt.os.mkdir .dbt.db;
+    .dbt.withDomains[(enlist[`sym]!enlist `a`b`c`d)] {
+        .Q.dd[.dbt.segs 0;`2026.01.01`t`] set ([] s: `sym$`a`b);
+        .Q.dd[.dbt.segs 1;`2026.01.02`t`] set ([] s: `sym$`b`d)};
+    .Q.dd[.dbt.db;`par.txt] 0: 1_' string .dbt.segs}]
+t.after[{.dbt.rmrf each .dbt.segs}]
+
+t.assertMatch[{.dbt.m.symStats .dbt.db}; ([] symfile: enlist `sym; total: enlist 4; used: enlist 3; ratio: enlist 0.75); ([name: "partitions of all segments"])]
 
 
 t.feature`addTab

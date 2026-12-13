@@ -2,6 +2,16 @@
 
 _This document provides the version history of the KDB-X DBmaint Module, detailing released versions, fixes, and improvements._
 
+## 3.1.0
+
+**Release Date**: 2026-12-13
+
+### Fixes and Improvements
+
+- New function `symStats`: the number of symbols in each sym file, the number the database uses, and their ratio. Columns can be enumerated against different sym files, see `.Q.ens`. See [Sym File Functions](reference.md#sym-file-functions).
+- New health check `checkFlatEnums`: lists the columns of flat tables that are enumerated against a sym file. Such columns are usually an oversight, for example a saved query result of a partitioned table. See [`checkFlatEnums`](reference.md#checkflatenums).
+- New function `fixFlatEnums`: replaces these enumerations with symbols. Foreign keys, keys, nested columns and compression are kept. See [`fixFlatEnums`](reference.md#fixflatenums).
+
 ## 3.0.0
 
 **Release Date**: 2026-12-04

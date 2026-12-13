@@ -100,6 +100,17 @@ checkDotDEquality:{[db:getFSym;tname:`s]
     1b
  }
 
+// @brief Check that no flat table in the database root has a column enumerated against a sym file.
+// Flat tables are loaded whole, so they do not need enumerations, which tie them to the sym file.
+// They usually come from saving a query result of a splayed or partitioned table. Foreign keys are not reported.
+// @param db string|symbol|file symbol Path to database root.
+checkFlatEnums:{[db:getFSym]
+    r: flatEnumCols db;
+    if[count r;
+        fail[`EFLATENUM] "Enumerated column(s) in flat table(s), fix with fixFlatEnums: ", ", " sv {string[x],".",string y}'[r`tname;r`cname]];
+    1b
+ };
+
 // @brief Add a new table to all partitions of a database.
 // @param db string|symbol|file symbol Path to database root.
 // @param tname symbol New table name.
@@ -427,6 +438,27 @@ addMissingCols:logged[`addMissingCols;0b] {[db:getFSym;tname:`s;goodTdir:getFSym
     tdirs where latestLast[add1MissingCols[goodTdir]; tdirs]
  };
 
+// @brief Replace the enumerations against sym files in the flat tables of the database root by symbols.
+// Foreign keys, keys and compression are kept. See checkFlatEnums.
+// @param db string|symbol|file symbol Path to database root.
+// @return fileSymbols Paths of the flat tables that were rewritten.
+fixFlatEnums:logged[`fixFlatEnums;0b] {[db:getFSym]
+    r: flatEnumCols db;
+    s: distinct raze r`symfiles;
+    if[count m: s where null symFileCount[db] each s;
+        fail[`ENOTFOUND] "Sym file(s) not found: ", "," sv string m];
+    syms: s!get each .Q.dd[db;] each s;
+    paths: (`$()), distinct r`path;
+    {[syms;f]
+        t: get f;
+        kc: keys t;
+        t: deEnum[syms] each flip 0!t;
+        (f, getCompParam f) set $[count kc; kc xkey flip t; flip t];
+        logInfo "Replaced enumerations by symbols in ", 1_string f
+     }[syms] each paths;
+    paths
+ };
+
 
 // @brief List all column names of the given table.
 // @param db string|symbol|file symbol Path to database root.
@@ -437,6 +469,126 @@ listCols:{[db:getFSym;tname:`s]
     if[t ~`flat; :cols get db, tname];
     getColNames $[t ~ `splayed; .Q.dd[db;tname]; last checkTablePathsExist enlist last byPartition buildTablePaths[db;tname]]
   };
+
+// @brief Basic statistics of the sym files (enumeration domains) of a database.
+// Reads the columns of every flat and splayed table in the database root and every table in every partition.
+// Columns can be enumerated against different sym files, see .Q.ens.
+// @param db string|symbol|file symbol Path to database root.
+// @param symfiles symbol|symbols Optional: names of the sym files to restrict to.
+// @return table One row per sym file with columns symfile (name of the sym file), total (count of the sym file),
+//      used (number of its symbols that enumerated columns refer to) and ratio (used divided by total).
+symStats:('[{[p]
+    if[not count[p] in 1 2; fail[`EARGS] "one or two parameters must be passed to symStats"];
+    db: getFSym first p;
+    if[()~key db; fail[`ENOTFOUND] "kdb+ object not found at: ", 1_string db];
+    idx: enumIdxDb db;
+    sf: $[2=count p; distinct (),p 1; asc key idx];
+    total: symFileCount[db] each sf;
+    if[2=count p;
+        if[count m: sf where null total; fail[`ENOTFOUND] "Sym file(s) not found: ", "," sv string m];
+        if[count m: sf where -1=total; fail[`ETYPE] "Not a sym file: ", "," sv string m]];
+    / domains that are not symbol lists are tables of foreign keys
+    sf@:k: where not -1=total;
+    total@:k;
+    used: {[idx;s] count idx s}[idx] each sf;
+    ([] symfile: sf; total; used; ratio: used % total)
+ };enlist]);
+
+// @brief Number of symbols in a sym file.
+// @param db fileSymbol Path to database root.
+// @param s symbol Name of the sym file.
+// @return long Count of the sym file, null if it does not exist, -1 if it is not a symbol list.
+symFileCount:{[db:`s;s:`s]
+    if[()~key f: .Q.dd[db;s]; :0N];
+    if[not f~key f; :-1];
+    $[11h=type v: get f; count v; -1]
+ };
+
+// @brief Distinct indexes into the sym files that the enumerated columns of a database refer to.
+// @param db fileSymbol Path to database root.
+// @return dict Sym file names mapped to the distinct indexes.
+enumIdxDb:{[db:`s]
+    root: rootPaths db;
+    isDir: {not x~key x} each root;
+    tdirs: (root where isDir), raze {[part] .Q.dd[part;] each key part} each partitionPaths db;
+    tdirs@:where {`.d in key x} each tdirs;
+    r: {[tdir] enumIdx each get each .Q.dd[tdir;] each getColNames tdir} peach tdirs;
+    flat: {[f] t: @[get;f;{::}]; $[.Q.qt t; enumIdx each value flip 0!t; ()]} each root where not isDir;
+    mergeIdx raze r, flat
+ };
+
+// @brief Paths of the objects in the database root: flat tables, splayed tables and sym files.
+// Partitions, par.txt and $-suffixed directories are left out.
+// @param db fileSymbol Path to database root.
+// @return fileSymbols
+rootPaths:{[db:`s]
+    e: key[db] except `par.txt;
+    e@:where not (e like "*$") or e like "[0-9]*";
+    .Q.dd[db;] each e
+ };
+
+// @brief Columns of the flat tables in the database root that are enumerated against a sym file.
+// Foreign keys, enumerated against a table, are left out.
+// @param db fileSymbol Path to database root.
+// @return table Columns path (the flat table file), tname, cname and symfiles (the sym files the column is enumerated against).
+flatEnumCols:{[db:`s]
+    files: f where {x~key x} each f: rootPaths db;
+    r: raze {[f]
+        t: @[get;f;{::}];
+        if[not .Q.qt t; :()];
+        d: key each enumIdx each flip 0!t;
+        {[f;c;s] (f; last ` vs f; c; s)}[f]'[where 0<count each d; d where 0<count each d]
+     } each files;
+    r: flip `path`tname`cname`symfiles!$[count r; flip r; 4#enlist ()];
+    s: distinct raze r`symfiles;
+    keep: s where -1<>symFileCount[db] each s;
+    r: update symfiles: symfiles inter\: keep from r;
+    select from r where 0<count each symfiles
+ };
+
+// @brief Replace the enumerations against sym files by symbols, in a column simple or nested to any depth.
+// Enumerations against other domains, i.e. foreign keys, are kept.
+// @param syms dict Sym file names mapped to their symbols.
+// @param x any Column data, or an item of a nested column.
+deEnum:{[syms;x]
+    t: type x;
+    if[abs[t] within 20 76; :$[(k: key x) in key syms; syms[k] `long$x; x]];
+    if[t in 0 77h; :.z.s[syms] each x];
+    x
+ };
+
+// @brief Distinct indexes of an enumerated column, simple or nested to any depth.
+// Null enumerations are not counted.
+// @param c any Column data, or an item of a nested column.
+// @return dict Sym file names mapped to the distinct indexes, empty if c holds no enumeration.
+enumIdx:{[c]
+    t: type c;
+    if[abs[t] within 20 76; :enlist[key c]!enlist nonNullIdx distinct (),c];
+    if[(not t in 0 77h) or 0=count c; :()!()];
+    if[(type r: raze c) within 20 76; :enlist[key r]!enlist nonNullIdx distinct r];
+    / items enumerated against different sym files, enumerated atoms, or lists nested deeper
+    ts: type each c;
+    e: c where abs[ts] within 20 76;
+    g: group key each e;
+    d: key[g]!{nonNullIdx distinct raze (),/:x} each e value g;
+    mergeIdx (d; .z.s raze c where ts in 0 77h)
+ };
+
+// @brief Indexes of an enumeration without the nulls.
+// @param e enum Enumeration vector.
+// @return longs
+nonNullIdx:{[e] i where not null i: `long$e};
+
+// @brief Merge dictionaries of sym file names mapped to indexes.
+// @param ds dicts Dictionaries returned by enumIdx.
+// @return dict
+mergeIdx:{[ds]
+    k: raze key each ds;
+    v: raze value each ds;
+    if[0=count k; :()!()];
+    g: group k;
+    key[g]!{distinct raze x} each v value g
+ };
 
 // @brief Preflight an operation without changing anything: list the paths it would change, in execution order,
 // and the conflicts that would make it fail.
@@ -556,11 +708,11 @@ planNote:{[op;args;flat;tdir]
  };
 
 export:([
-    checkTabExistence; checkColFiles; checkDotDEquality;
+    checkTabExistence; checkColFiles; checkDotDEquality; checkFlatEnums;
     addTab; delTab; renameTab; copyTab; reorderCols;
     addCol; delCol; renameCol; copyCol;
     fnCol; castCol; setAttr; rmAttr;
-    addMissingCols; listCols;
+    addMissingCols; fixFlatEnums; listCols; symStats;
     plan; setLogger; getLogger
  ]);
 
@@ -634,13 +786,21 @@ segmentPath:{[db;s] hsym `$$["/"=first s; s; (1_string db),"/",s]};
 buildTablePaths1:('[{[p]
     if[not count[p] in 2 3; fail[`EARGS] "two or three parameters must be passed to buildTablePaths"];
     (db:`s;tname:`s): 2#p;
+    parts: partitionPaths db;
+    if[3=count p; parts@:where (last each ` vs/: parts) in `$string p 2];
+    .Q.dd[;tname] each parts
+ };enlist]);
+
+// @brief Paths of all partitions of a database, including those of the segments listed in par.txt.
+// @param db fileSymbol Path to database root.
+// @return fileSymbols Partition directories.
+partitionPaths:{[db:`s]
     if[0=count files:key db; :`$()];
-    if[any files like "par.txt"; :raze {buildTablePaths1 . x} each (segmentPath[db;] each segs where 0<count each segs: read0 .Q.dd[db;`par.txt]) ,\: 1_p];
+    if[any files like "par.txt"; :raze .z.s each segmentPath[db;] each segs where 0<count each segs: read0 .Q.dd[db;`par.txt]];
     files@:where files like "[0-9]*";
     files@:where not files like "*$"; / ignore directories ending with $
-    if[3=count p; files: files inter `$string p 2];
-    (.Q.dd[db;] ,[;tname]@) each files
- };enlist]);
+    .Q.dd[db;] each files
+ };
 
 // @brief Sort table directories by partition, most recent partition last.
 // @param tdirs fileSymbols Table directories.

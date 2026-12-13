@@ -2,11 +2,12 @@
 
 KDB-X databases require ongoing maintenance as datasets evolve and schemas change. This module provides utility functions for kdb+ database tables, designed for use with [flat](https://code.kx.com/kdb-x/how_to/interact_with_databases/object.html), [splayed](https://code.kx.com/kdb-x/how_to/interact_with_databases/splayed-tables.html), [partitioned](https://code.kx.com/kdb-x/how_to/interact_with_databases/partition.html) and [segmented](https://code.kx.com/kdb-x/how_to/interact_with_databases/segment.html) tables. Think of these as on-disk equivalents of built-in q table functions: for example, `xcol` applies to in-memory tables, while `dbmaint.renameCol` applies to persisted tables.
 
-The module provides three categories of utility:
+The module provides four categories of utility:
 
 1. **Health check functions**: Identify synchronization issues between partitions or between column files and column order (`.d`) files.
 1. **Table-level functions**: Handle structural changes like adding, deleting, renaming tables or reordering columns of a table.
 1. **Column-level functions**: Manage individual column names, attributes, and data transformations.
+1. **Sym file functions**: Report how much of each sym file the database uses, and remove enumerations from flat tables.
 
 ![DBMaint module demo: addCol, castCol, renameCol, setLogger, plan](dbmaint-module.gif)
 
@@ -54,6 +55,8 @@ q)dbmaint.renameCol[`:db;`trade;`size;`price]
 | `ETABLETYPE` | The function does not apply to this type of table. |
 | `ECOLFILES` | Column files do not match the column order file (`.d`). Health checks only. |
 | `EDOTD` | Column order files differ between partitions. Health checks only. |
+| `EFLATENUM` | A flat table has a column enumerated against a sym file. Health checks only. |
+| `ETYPE` | A file named as a sym file is not a symbol list. |
 | `ELOGGER` | The logger passed to `setLogger` is not valid. |
 | `ECMD` | An external command (copy or move) failed. The description includes its error output. |
 | OS error code, for example `ENOENT` or `EACCES` | A file system call of the [OS module](https://code.kx.com/kdb-x/modules/os/os.html#file-system-functions) failed. The code is the one the OS module reports, so it can differ between platforms. |
@@ -212,11 +215,14 @@ Use the health check functions on partitioned tables.
 - `checkTabExistence`: Checks if a table exists in all partitions of a database.
 - `checkColFiles`: Checks table directories if column order files (`.d`) match column file list.
 - `checkDotDEquality`: Checks all table partitions if column order files (`.d`) are the same.
+- `checkFlatEnums`: Checks that no flat table in the database root has a column enumerated against a sym file. See [`checkFlatEnums`](#checkflatenums).
 
-All health check functions accept two parameters:
+All health check functions except `checkFlatEnums` accept two parameters:
 
 - path to the database root (string, symbol or file symbol)
 - table name.
+
+`checkFlatEnums` takes only the path to the database root, because it checks every flat table.
 
 They return `1b` if the check passes and signal an error that describes the problem otherwise. `checkColFiles` returns `0b` for flat tables, and `checkDotDEquality` returns `0b` for tables that are not partitioned, because the checks do not apply to them.
 
@@ -228,6 +234,10 @@ dbmaint.checkTabExistence["db"; `quote]
 
 ```q
 dbmaint.checkDotDEquality[`db; `trade]
+```
+
+```q
+dbmaint.checkFlatEnums`:db
 ```
 
 ## Table Functions
@@ -654,4 +664,132 @@ List the columns of the `trade` table:
 ```q
 q)dbmaint.listCols[`db;`trade]
 `time`sym`size`price`company`moves
+```
+
+## Sym File Functions
+
+### `symStats`
+
+Returns basic statistics of the sym files of a database: how many symbols each sym file holds and how many of them the database uses. A low ratio shows a sym file that has grown with symbols no column refers to any more, and is a candidate for [compaction](https://code.kx.com/kdb-x/how_to/interact_with_databases/symfiles.html#compact-a-sym-file). `symStats` changes nothing.
+
+```q
+dbmaint.symStats[db]
+dbmaint.symStats[db;symfiles]
+```
+
+`symStats` reads every column listed in `.d` of every splayed table in the database root and of every table in every partition (including the segments of a segmented database), and every column of the flat tables in the database root. Columns can be enumerated against different sym files (see [`.Q.ens`](https://code.kx.com/kdb-x/ref/dotq.html#ens-enumerate-against-domain)), so each enumerated column counts toward the sym file it is enumerated against. Nested columns are searched to any depth, for enumerated vectors and atoms. Null enumerations are not counted. Foreign keys are enumerated against a table, not a sym file, so they are left out. It reads all symbol columns of the database, so on a large database it takes as long as reading them.
+
+#### Parameters
+
+| Parameter  | Type                               | Description |
+|------------|------------------------------------|-------------|
+| `db`       | `string`, `symbol` or `fileSymbol` | Path to the database root. |
+| `symfiles` | `symbol` or `symbol[]`             | Optional: names of the sym files in the database root to restrict to. A sym file that no column refers to is listed only if you name it here. |
+
+#### Returns
+
+(`table`) One row per sym file, sorted by name or in the order of `symfiles`:
+
+| Column    | Description |
+|-----------|-------------|
+| `symfile` | Name of the sym file. |
+| `total`   | Number of symbols in the sym file (`count sym`). Null if columns are enumerated against a sym file that does not exist. |
+| `used`    | Number of symbols of the sym file that enumerated columns refer to. |
+| `ratio`   | `used` divided by `total`. |
+
+It fails with `ENOTFOUND` if a sym file named in `symfiles` does not exist, and with `ETYPE` if it is not a symbol list.
+
+#### Example
+
+Every symbol of the sample database is in use:
+
+```q
+q)dbmaint.symStats`:db
+symfile total used ratio
+------------------------
+sym     69    69   1
+```
+
+Deleting the `trade` table leaves symbols in the sym file that no column refers to:
+
+```q
+q)dbmaint.delTab[`:db;`trade];
+q)dbmaint.symStats`:db
+symfile total used ratio
+----------------------------
+sym     69    51   0.7391304
+```
+
+A table enumerated against a sym file of its own gets its own row. Pass sym file names to restrict the result:
+
+```q
+q)`:db/news/ set .Q.ens[`:db; ([] headline: `$("Rates hold";"Chip rally";"Rates hold")); `newsSym];
+q)dbmaint.symStats`:db
+symfile total used ratio
+----------------------------
+newsSym 2     2    1
+sym     69    51   0.7391304
+q)dbmaint.symStats[`:db;`newsSym]
+symfile total used ratio
+------------------------
+newsSym 2     2    1
+```
+
+### `checkFlatEnums`
+
+Checks that no flat table in the database root has a column enumerated against a sym file. It returns `1b` if the check passes, and otherwise fails with `EFLATENUM`, listing the columns as `table.column`.
+
+```q
+dbmaint.checkFlatEnums[db]
+```
+
+Only splayed and partitioned tables need enumerations. Their columns are memory-mapped, and mapping needs fixed-width items, so each symbol is stored as an index into the sym file. A flat table is loaded whole, and plain symbol columns serialize without a sym file. An enumerated column in a flat table therefore has no benefit and is usually an oversight: a query result of a splayed or partitioned table keeps its enumerations, and saving it with `set` writes them to the file. The flat table then cannot be read without the sym file, and a [sym file compaction](https://code.kx.com/kdb-x/how_to/interact_with_databases/symfiles.html#compact-a-sym-file) that does not rewrite it corrupts it.
+
+Foreign keys (columns enumerated against a keyed table) are deliberate, so they are not reported. Simple and nested columns are checked, and keyed tables are checked in both their key and value columns.
+
+| Parameter | Type                               | Description |
+|-----------|------------------------------------|-------------|
+| `db`      | `string`, `symbol` or `fileSymbol` | Path to the database root. |
+
+#### Example
+
+Save a query result as a flat table, then check the database:
+
+```q
+q)\l db
+q)`:lastpx set select last price by sym from trade where date=last date;
+q)dbmaint.checkFlatEnums`:.
+'EFLATENUM: Enumerated column(s) in flat table(s), fix with fixFlatEnums: lastpx.sym
+```
+
+### `fixFlatEnums`
+
+Replaces the enumerations against sym files in the flat tables of the database root with symbols, so the tables no longer depend on the sym file. Columns that `checkFlatEnums` does not report are not changed: foreign keys stay enumerated. Keys, nested columns and compression are kept, and a null enumeration becomes the null symbol.
+
+```q
+dbmaint.fixFlatEnums[db]
+```
+
+| Parameter | Type                               | Description |
+|-----------|------------------------------------|-------------|
+| `db`      | `string`, `symbol` or `fileSymbol` | Path to the database root. |
+
+#### Returns
+
+(`fileSymbol[]`) Paths of the flat tables it rewrote. Empty if there was nothing to fix.
+
+It fails with `ENOTFOUND`, before it rewrites any table, if a column is enumerated against a sym file that does not exist.
+
+#### Example
+
+Continuing the example above:
+
+```q
+q)dbmaint.fixFlatEnums`:.
+,`:./lastpx
+q)dbmaint.checkFlatEnums`:.
+1b
+q)\l .
+q)type each flip key lastpx
+sym| 11
 ```
