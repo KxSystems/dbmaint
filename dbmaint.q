@@ -76,29 +76,62 @@ checkTabExistence:{[db:getFSym;tname:`s]
  };
 
 
+// @brief Table directories of a partitioned table, without the partitions that do not have the table,
+// which checkTabExistence reports. Fails if no partition has the table.
+// @param db fileSymbol Path to database root.
+// @param tname symbol Table name.
+// @return fileSymbols
+existingTablePaths:{[db:`s;tname:`s]
+    p: buildTablePaths[db;tname];
+    if[0=count e: p where {not ()~key x} each p; checkTablePathsExist p];
+    e
+ };
+
 // @brief Check table partitions if column order files (`.d`) match column file list.
 // i.e. table directory is not missing any column files
-// and does not have unknown column files.
+// and does not have unknown column files. Partitions without the table are skipped, see checkTabExistence.
 // @param db string|symbol|file symbol Path to database root.
 // @param tname symbol Table name.
 checkColFiles:{[db:getFSym;tname:`s]
     t:getTableType[db;tname];
     if[`flat ~ t; :0b];
     check1ColFiles each $[`splayed ~ t; enlist .Q.dd[db;tname];
-        buildTablePaths[db;tname]];
+        existingTablePaths[db;tname]];
     1b
  }
 
 // @brief Check all table partitions if column order files (`.d`) files are the same.
+// Partitions without the table are skipped, see checkTabExistence.
 // @param db string|symbol|file symbol Path to database root.
 // @param tname symbol Table name.
 checkDotDEquality:{[db:getFSym;tname:`s]
     if[not `partOrMissing ~ getTableType[db;tname]; :0b];
-    d:differ get each .Q.dd[;`.d] each p:buildTablePaths[db;tname];
+    d:differ get each .Q.dd[;`.d] each p:existingTablePaths[db;tname];
     if[1< sum d;
         fail[`EDOTD] ".d mismatch at: ", 1_string first 1_p where d];
     1b
  }
+
+// @brief Check that each column of a table is enumerated against at most one sym file, in all partitions.
+// A query over partitions enumerated against different sym files treats the same symbol as different values,
+// for example in select by. Reads every column of the table. Foreign keys are not reported.
+// @param db string|symbol|file symbol Path to database root.
+// @param tname symbol Table name.
+checkEnumDomains:{[db:getFSym;tname:`s]
+    t: getTableType[db;tname];
+    if[`flat ~ t; :0b];
+    / partitions without the table are reported by checkTabExistence
+    tdirs: $[`splayed ~ t; enlist .Q.dd[db;tname]; existingTablePaths[db;tname]];
+    d: {[tdir] c!allDomains each get each .Q.dd[tdir;] each c: getColNames tdir} peach tdirs;
+    c: distinct raze key each d;
+    / tables in the root are the domains of foreign keys
+    v: {[d;c] distinct raze d @\: c}[d] each c;
+    v: v except\: key[db] except symFiles db;
+    if[count m: where 1<count each c!v;
+        fail[`EMIXEDDOMAIN] "Column(s) enumerated against several sym files: ",
+            "; " sv {string[x], " (", (", " sv string y), ")"}'[m; (c!v) m]];
+    1b
+ };
 
 // @brief Check that no flat table in the database root has a column enumerated against a sym file.
 // Flat tables are loaded whole, so they do not need enumerations, which tie them to the sym file.
@@ -111,31 +144,92 @@ checkFlatEnums:{[db:getFSym]
     1b
  };
 
+// @brief Run the health checks and report the result of each, instead of failing on the first problem.
+// checkFlatEnums runs once for the database, the other checks once for each table.
+// checkEnumDomains reads every column of every table, so on a large database it takes long: exclude it to run only
+// the checks that read directories and .d files.
+// @param db string|symbol|file symbol Path to database root.
+// @param tnames symbol|symbols Optional: tables to check. An empty list checks every table: the flat and splayed
+//      tables in the database root and the tables found in any partition.
+// @param exclude symbol|symbols Optional: names of health checks to leave out, for example `checkEnumDomains.
+// @return table One row per check and table with columns check, table (null for checkFlatEnums), status
+//      (`ok, `fail, or `na if the check does not apply to the table) and detail (the error of a failed check).
+checkHealth:('[{[p]
+    if[not count[p] within 1 3; fail[`EARGS] "one to three parameters must be passed to checkHealth"];
+    db: getFSym first p;
+    if[()~key db; fail[`ENOTFOUND] "kdb+ object not found at: ", 1_string db];
+    tnames: $[(1<count p) and 0<count p 1; (),p 1; dbTables db];
+    exclude: $[3=count p; (),p 2; `$()];
+    if[count u: exclude except healthChecks; fail[`EARGS] "Unknown health check(s): ", "," sv string u];
+    tc: (1_healthChecks) except exclude;
+    r: $[`checkFlatEnums in exclude; (); enlist runCheck[db;`checkFlatEnums;`]];
+    r,: raze {[db;tc;tname] runCheck[db;;tname] each tc}[db;tc] each tnames;
+    flip `check`table`status`detail!$[count r; flip r; (`$();`$();`$();())]
+ };enlist]);
+
+// Names of the health checks, the one for the whole database first.
+healthChecks: `checkFlatEnums`checkTabExistence`checkColFiles`checkDotDEquality`checkEnumDomains;
+
+// @brief Run one health check with its error trapped.
+// @param db fileSymbol Path to database root.
+// @param c symbol Name of the health check.
+// @param tname symbol Table name, null for checkFlatEnums.
+// @return list (check; table; status; detail).
+runCheck:{[db;c;tname]
+    f: (healthChecks!(checkFlatEnums;checkTabExistence;checkColFiles;checkDotDEquality;checkEnumDomains)) c;
+    r: .[f; $[null tname; enlist db; (db;tname)]; {x}];
+    (c; tname), $[r ~ 1b; (`ok; ""); r ~ 0b; (`na; $[c ~ `checkDotDEquality; "only applies to partitioned tables"; "does not apply to flat tables"]); (`fail; r)]
+ };
+
+// @brief Names of the tables of a database: the flat and splayed tables in the root and the tables of every partition.
+// A flat table is recognised by the header of its file, so no file is loaded.
+// @param db fileSymbol Path to database root.
+// @return symbols Sorted table names.
+dbTables:{[db:`s]
+    root: rootPaths db;
+    isDir: {not x~key x} each root;
+    splayed: root where isDir & {`.d in key x} each root;
+    flat: f where isTableFile each f: root where not isDir;
+    part: raze {k where not (k: key x) like "*$"} each partitionPaths db;
+    asc distinct (last each ` vs/: splayed, flat), part
+ };
+
+// @brief True if a file holds a table or a keyed table, from the first bytes of the file.
+// @param f fileSymbol
+isTableFile:{[f]
+    h: @[read1; (f;0;4); {0x}];
+    $[(4>count h) or not 0xff01 ~ 2#h; 0b; 0x62=h 2; 1b; (0x63=h 2) and 0x62=h 3]
+ };
+
 // @brief Add a new table to all partitions of a database.
 // @param db string|symbol|file symbol Path to database root.
 // @param tname symbol New table name.
 // @param data table New table data.
 // @param tabletype symbol `splayed`partOrMissing or `flat.
 // @param opt dict optional parameters as a dictionary with keys:
-//      - domain symbol Sym file (domain) name. Default: `sym. Only used if table has symbol columns. Otherwise ignored.
+//      - domain symbol Sym file (domain) name. Default: `sym, see pickDomain. Only used if table has symbol columns. Otherwise ignored.
+//      - domaincheck boolean Default: 1b. Fail if no domain is given and the database has sym files but none named sym.
 //      - compparam int[3]|dict Default: 0 0 0. Compression parameter passed to `set`.
+// Columns enumerated against a sym file in memory are written as symbols to a flat table and are enumerated
+// against the domain otherwise. Foreign keys are kept.
 // @return fileSymbols Paths of the new table: the flat table file, or its table directories in partition order.
 addTab:logged[`addTab;1b] {[p]
     if[not count[p] in 4 5; fail[`EARGS] "four or five parameters must be passed to addTab"];
     (db:getFSym;tname:getName;data; tabletype:`s):4#p;
-    opt: ([domain:`sym; compparam: 0 0 0i]);
+    opt: ([domain:`; domaincheck:1b; compparam: 0 0 0i]);
     if[5=count p; opt,:p 4;];
 
     if[not tabletype in `flat`splayed`partitioned;
         fail[`ETABLETYPE] "Table type must be flat, splayed or partitioned, not ", string tabletype];
     tdirs: addTabPaths[db;tname;tabletype];
+    data: symValuesTab data;
     if[tabletype ~ `flat;
         (.Q.dd[db;tname], $[99h ~ type opt`compparam;enlist;] opt`compparam) set data;
         logInfo "Added flat table ", 1_string .Q.dd[db;tname];
         :tdirs];
 
     part: tabletype ~ `partitioned;
-    data: .Q.ens[db;data;opt `domain];
+    if[any isSymCol each flip 0!data; data: .Q.ens[db;data;pickDomain[db;opt;`$()]]];
     id: newRunId[];
     latestLast[add1Tab[part;id;"i"$opt`compparam;data]; tdirs];
     removeAux[auxPath[`staging;id;part] each tdirs; part];
@@ -241,20 +335,25 @@ reorderCols:logged[`reorderCols;0b] {[db:getFSym;tname:`s;order]
 // @param cname symbol Column name.
 // @param default any Default value of the column.
 // @param opt dict optional parameters as a dictionary with keys:
-//      - domain symbol Sym file (domain) name. Default: `sym. Only used if table has symbol columns. Otherwise ignored.
+//      - domain symbol Sym file (domain) name. Default: the sym file the other columns of the table are enumerated
+//        against, see pickDomain. Only used if default is a symbol. Otherwise ignored.
+//      - domaincheck boolean Default: 1b. Fail if the domain cannot be chosen, or differs from that of the table.
 //      - compparam int[3] Default: 0 0 0. Compression parameter passed to `set`.
 // @return fileSymbols Paths of the changed table: the flat table file, or its table directories in partition order.
 addCol:logged[`addCol;1b] {[p]
     if[not count[p] in 4 5; fail[`EARGS] "four or five parameters must be passed to addCol"];
     (db:getFSym;tname:`s;cname:getName;default):4#p;
-    opt: ([domain:`sym; compparam: 0 0 0i]);
+    opt: ([domain:`; domaincheck:1b; compparam: 0 0 0i]);
     if[5=count p; opt,:p 4;];
+    default: symValues default;
     t: getTableType[db;tname];
     if[t ~ `flat;
         tab: get db, tname;
         if[cname in cols tab;
             fail[`EEXIST] "Column ", (string cname), " already exists in ", string tname];
-        (.Q.dd[db;tname], opt`compparam) set @[tab; cname; :; (count tab)#enlist default];
+        / the whole file is rewritten: it keeps its compression unless compparam is given
+        cp: $[(5=count p) and `compparam in key p 4; "i"$opt`compparam; getCompParam .Q.dd[db;tname]];
+        (.Q.dd[db;tname], cp) set @[tab; cname; :; (count tab)#enlist default];
         logInfo "Added column ", string[cname], " to ", 1_string .Q.dd[db;tname];
         :enlist .Q.dd[db;tname]];
     tdirs: checkColPathNotExist[cname] $[`splayed ~ t;
@@ -262,7 +361,7 @@ addCol:logged[`addCol;1b] {[p]
     checkDotDExist tdirs;
     / enumerate after the checks: it appends new symbols to the domain
     if[11h=abs type default;
-        default:.Q.dd[db;opt `domain]?default];
+        default:.Q.dd[db;pickDomain[db;opt;tabDomains[db;last byPartition tdirs]]]?default];
     latestLast[add1Col[;cname;default;"i"$opt`compparam]; tdirs];
     byPartition tdirs
  };
@@ -365,7 +464,8 @@ copyCol:logged[`copyCol;0b] {[db:getFSym;tname:`s;srcCol:`s;dstCol:getName]
 // @param fn function Unary function to apply to the column.
 // @param dates date|date[] Optional: date or list of dates to restrict to.
 // @return fileSymbols Paths of the table whose column was rewritten, in partition order. Partitions where fn did not change the column are left out.
-fnColImpl:{[p]
+// @param enum boolean 1b to enumerate symbols in the results, 0b to write them as they are (setAttr, rmAttr).
+fnColImpl:{[enum;p]
     if[not count[p] in 4 5; fail[`EARGS] "four or five parameters must be passed to fnCol"];
     (db:getFSym;tname:`s;cname:`s;fn):4#p;
     t: getTableType[db;tname];
@@ -380,14 +480,28 @@ fnColImpl:{[p]
         newVal: fn tab cname;
         checkFnResult[newVal; count tab; cname; 1_string .Q.dd[db;tname]];
         tab: @[tab; cname; :; newVal];
-        (.Q.dd[db;tname], getCompParam[.Q.dd[db;tname]]) set $[count kc; kc xkey tab; tab];
+        id: newRunId[];
+        replaceFlat[id; .Q.dd[db;tname]; $[count kc; kc xkey tab; tab]];
+        removeAux[enlist auxPath[`staging;id;0b;.Q.dd[db;tname]]; 0b];
         logInfo "Updated column ", string[cname], " in ", 1_string .Q.dd[db;tname];
         :enlist .Q.dd[db;tname]];
     tdirs: byPartition checkColPathExist[cname] $[t ~ `splayed; enlist .Q.dd[db;tname];
         checkTablePathsExist buildTablePaths . (db;tname), $[5=count p;enlist p 4;()]];
-    tdirs where fn1Col[;cname;fn] peach tdirs
+    part: t ~ `partOrMissing;
+    id: newRunId[];
+    en: $[enum; fnColEnum[db;cname;tdirs]; ()!()];
+    / without secondary threads every table directory is processed on the main thread, which can extend a sym file
+    main: (0=system "s") or 1=count tdirs;
+    r: $[main; fn1Col[db;part;id;en;1b;;cname;fn] each tdirs; fn1Col[db;part;id;en;0b;;cname;fn] peach tdirs];
+    / peach threads cannot extend a sym file, so partitions whose result has new symbols are redone on the main thread
+    retry: where r ~\: `retry;
+    redone: fn1Col[db;part;id;en;1b;;cname;fn] each tdirs retry;
+    / only the partitions that were rewritten have a staging directory
+    done: tdirs asc (where r ~\: 1b), retry where redone;
+    if[count done; {[id;part;done;area] removeAux[auxPath[area;id;part] each done; part]}[id;part;done] each `staging`trash];
+    done
     };
-fnCol:logged[`fnCol;1b] fnColImpl;
+fnCol:logged[`fnCol;1b] fnColImpl[1b];
 
 // @brief Cast a column to a given type.
 // @param db string|symbol|file symbol Path to database root.
@@ -399,7 +513,7 @@ fnCol:logged[`fnCol;1b] fnColImpl;
 castCol:logged[`castCol;1b] {[p]
     if[not count[p] in 4 5; fail[`EARGS] "four or five parameters must be passed to castCol"];
     fn: $["string" ~ p 3; string; p[3]$];
-    fnColImpl (3#p),fn,$[5=count p;enlist last p;()]
+    fnColImpl[1b] (3#p),fn,$[5=count p;enlist last p;()]
     };
 
 // @brief Set an attribute on a column.
@@ -411,7 +525,8 @@ castCol:logged[`castCol;1b] {[p]
 // @return fileSymbols See fnCol.
 setAttr:logged[`setAttr;1b] {[p]
     if[not count[p] in 4 5; fail[`EARGS] "four or five parameters must be passed to setAttr"];
-    fnColImpl (3#p),(p[3]#),$[5=count p;enlist last p;()]
+    / an attribute does not change the representation of the column, so symbols are not enumerated
+    fnColImpl[0b] (3#p),(p[3]#),$[5=count p;enlist last p;()]
     };
 
 // @brief Remove an attribute from a column.
@@ -422,7 +537,7 @@ setAttr:logged[`setAttr;1b] {[p]
 // @return fileSymbols See fnCol.
 rmAttr:logged[`rmAttr;1b] {[p]
     if[not count[p] in 3 4; fail[`EARGS] "three or four parameters must be passed to rmAttr"];
-    fnColImpl (3#p),(`#),$[4=count p;enlist last p;()]
+    fnColImpl[0b] (3#p),(`#),$[4=count p;enlist last p;()]
     };
 
 // @brief Add missing columns across all partitions of a table.
@@ -557,6 +672,92 @@ deEnum:{[syms;x]
     x
  };
 
+// @brief Replace the enumerations against symbol lists by symbols, in a column simple or nested to any depth.
+// Unlike deEnum, the domains are the variables the data was enumerated against in memory.
+// Enumerations against tables, i.e. foreign keys, are kept.
+// @param x any Column data, an item of a nested column, or an atom.
+symValues:{[x]
+    t: type x;
+    if[abs[t] within 20 76; :$[11h=type domainOf key x; value x; x]];
+    if[t in 0 77h; :.z.s each x];
+    x
+ };
+
+// @brief Value of an enumeration domain in memory. Like q, it looks a name without a namespace up in the root
+// namespace, not in the current one.
+// @param d symbol Domain name.
+// @return any The domain, 0 if it is not defined.
+domainOf:{[d]
+    $["."=first string d; @[get;d;{0}]; d in key `.; get[`.] d; 0]
+ };
+
+// @brief Replace the enumerations against symbol lists in the columns of a table by symbols. Keys are kept.
+// @param t table
+symValuesTab:{[t]
+    kc: keys t;
+    t: flip symValues each flip 0!t;
+    $[count kc; kc xkey t; t]
+ };
+
+// @brief True if .Q.ens would enumerate a column: a symbol vector or a list of symbol vectors.
+isSymCol:{[c] $[11h=type first c; all 11h=type each c; 11h=type c]};
+
+// @brief Names of the sym files in the database root, i.e. the files that hold a symbol list.
+// Only the first bytes of each file are read, so flat tables are not loaded.
+// @param db fileSymbol Path to database root.
+// @return symbols
+symFiles:{[db:`s]
+    f: f where {x~key x} each f: rootPaths db;
+    (`$()), {last ` vs x} each f where {0xff010b ~ @[read1;(x;0;3);{0x}]} each f
+ };
+
+// @brief Domains a column is enumerated against, reading every item of a nested column, at any depth.
+// @param c any Column data.
+// @return symbols Domain names, including tables of foreign keys.
+allDomains:{[c]
+    t: type c;
+    if[abs[t] within 20 76; :enlist key c];
+    if[(not t in 0 77h) or 0=count c; :`$()];
+    / raze joins enumerations against different domains into symbols
+    if[(type r: raze c) within 20 76; :enlist key r];
+    if[not type[r] in 0 11h; :`$()];
+    distinct raze .z.s each c
+ };
+
+// @brief Sym files that the columns of a splayed table directory are enumerated against.
+// Nested columns are read whole, so that items enumerated against another sym file are found.
+// @param db fileSymbol Path to database root.
+// @param tdir fileSymbol Table directory.
+// @return symbols
+tabDomains:{[db:`s;tdir:`s]
+    d: distinct raze allDomains each get each .Q.dd[tdir;] each getColNames tdir;
+    d inter symFiles db
+ };
+
+// @brief Choose the sym file that addTab and addCol enumerate symbols against.
+// A given domain is used, unless the table is enumerated against other sym files. Otherwise the sym file of the table
+// is used if it has one, and sym if the database has a sym file named sym or no sym file at all.
+// With domaincheck 0b nothing fails: a given domain is used, then the only sym file of the table, then sym.
+// @param db fileSymbol Path to database root.
+// @param opt dict Optional parameters of addTab or addCol. A null domain means no domain was given.
+// @param tdoms symbols Sym files the columns of the table are enumerated against, empty for a new table.
+// @return symbol Name of the sym file.
+pickDomain:{[db:`s;opt;tdoms]
+    d: opt`domain;
+    chk: opt`domaincheck;
+    if[not null d;
+        if[chk and (0<count tdoms) and not d in tdoms;
+            fail[`EDOMAIN] "Table is enumerated against ", (", " sv string tdoms), ", not ", string[d], ". Set domaincheck to 0b to use ", string d];
+        :d];
+    if[1=count tdoms; :first tdoms];
+    if[not chk; :`sym];
+    if[1<count tdoms;
+        fail[`EDOMAIN] "Table is enumerated against several sym files: ", (", " sv string tdoms), ". Pass a domain or set domaincheck to 0b"];
+    s: symFiles db;
+    if[(0=count s) or `sym in s; :`sym];
+    fail[`EDOMAIN] "No sym file named sym, pass a domain or set domaincheck to 0b. Sym files found: ", ", " sv string s
+ };
+
 // @brief Distinct indexes of an enumerated column, simple or nested to any depth.
 // Null enumerations are not counted.
 // @param c any Column data, or an item of a nested column.
@@ -603,6 +804,7 @@ plan:{[op:`s;args]
     if[not op in planOps; fail[`EARGS] "Unknown operation ", string op];
     ar: planArity op;
     if[not count[args] within ar; :planFail "EARGS: Wrong number of parameters for ", string op];
+    if[op ~ `fixFlatEnums; :planFixFlatEnums getFSym args 0];
     db: getFSym args 0;
     tname: args 1;
     t: getTableType[db;tname];
@@ -619,15 +821,19 @@ plan:{[op:`s;args]
         tdirs: tdirs except getFSym args 2;
         if[0=count tdirs; :planTable enlist (1;getFSym args 2;"nothing to do: the reference is the only partition";`ok;"")]];
     if[not top; tdirs: $[op in `delTab`delCol; reverse; ::] byPartition tdirs];
+    dom: planDomain[op;args;t;tdirs];
+    if[10h ~ type dom; :planFail dom];
     r: {[op;args;t;tdir] @[planChk[op;args;t;];tdir;{("conflict";"ERROR: ",x)}]}[op;args;t] each tdirs;
+    if[not null dom;
+        r: {[n;x] $[("ok" ~ x 0) and 0=count x 1; (x 0;n); x]}["enumerates symbols against ", string dom] each r];
     act: $[op ~ `addTab; $[`flat ~ args 3; "write the file"; planAction op];
         top and `flat ~ t; $[op ~ `delTab; "delete the file"; op in `renameTab`copyTab; planAction op; "rewrite the file"];
         planAction op];
     planTable flip (1+til count tdirs; tdirs; count[tdirs]#enlist act; `$first each r; last each r)
  };
 
-planOps: `addTab`delTab`renameTab`copyTab`reorderCols`addCol`delCol`renameCol`copyCol`fnCol`castCol`setAttr`rmAttr`addMissingCols;
-planArity: planOps!(4 5;2 2;3 3;3 3;3 3;4 5;3 3;4 4;4 4;4 5;4 5;4 5;3 4;3 3);
+planOps: `addTab`delTab`renameTab`copyTab`reorderCols`addCol`delCol`renameCol`copyCol`fnCol`castCol`setAttr`rmAttr`addMissingCols`fixFlatEnums;
+planArity: planOps!(4 5;2 2;3 3;3 3;3 3;4 5;3 3;4 4;4 4;4 5;4 5;4 5;3 4;3 3;1 1);
 planAction: planOps!(
     "write the new table, then move it into place";
     "move to the trash, then delete";
@@ -639,10 +845,24 @@ planAction: planOps!(
     "link the new name, rename in .d, delete the old name";
     "copy the column file(s), then replace .d";
     "rewrite the column file"; "rewrite the column file"; "rewrite the column file"; "rewrite the column file";
-    "write the missing column files, then replace .d");
+    "write the missing column files, then replace .d";
+    "rewrite the file with the enumerations replaced by symbols");
 
 planTable:{[rows] flip `step`path`action`status`detail!flip rows};
 planFail:{[msg] planTable enlist (1;`;"check parameters";`conflict;msg)};
+
+// @brief Preflight of fixFlatEnums: one row per flat table it would rewrite, with its enumerated columns.
+// @param db fileSymbol Path to database root.
+planFixFlatEnums:{[db]
+    r: flatEnumCols db;
+    if[0=count r; :planTable enlist (1;db;"nothing to do: no flat table has an enumerated column";`ok;"")];
+    paths: distinct r`path;
+    m: s where null symFileCount[db] each s: distinct raze r`symfiles;
+    det: $[count m;
+        count[paths]#enlist "ENOTFOUND: Sym file(s) not found: ", "," sv string m;
+        {[r;p] "columns ", "," sv string r[`cname] where r[`path]=p}[r] each paths];
+    planTable flip (1+til count paths; paths; count[paths]#enlist planAction`fixFlatEnums; count[paths]#$[count m;`conflict;`ok]; det)
+ };
 
 // @brief Conflicts of an operation that do not depend on the table directory.
 // Parameter and table type checks that the operation makes before it looks at the table.
@@ -661,6 +881,21 @@ planGlobal:{[op;args;t;nd]
     if[op in `renameCol`copyCol;
         if[args[2] ~ args 3; :"ESAME: New column name must be different from old column name"]];
     ""
+ };
+
+// @brief Sym file that addTab or addCol would enumerate symbols against, chosen with the same checks as the operation.
+// @return symbol|string The sym file, null if the operation enumerates nothing, or the EDOMAIN error the operation would signal.
+planDomain:{[op;args;t;tdirs]
+    if[not op in `addTab`addCol; :`];
+    r: .[{[op;args;t;tdirs]
+        opt: ([domain:`; domaincheck:1b]), $[5=count args; args 4; ()!()];
+        db: getFSym args 0;
+        if[op ~ `addTab;
+            :$[(`flat ~ args 3) or not any isSymCol each flip 0!symValuesTab args 2; `; pickDomain[db;opt;`$()]]];
+        $[(`flat ~ t) or not 11h=abs type symValues args 3; `; pickDomain[db;opt;tabDomains[db;last byPartition tdirs]]]
+        }; (op;args;t;tdirs); {x}];
+    / other errors are reported by planChk or by the operation itself
+    $[10h ~ type r; $[r like "EDOMAIN: *"; r; `]; r]
  };
 
 // @brief Conflicts of an operation in one table directory, found with the same checks as the operation.
@@ -708,7 +943,7 @@ planNote:{[op;args;flat;tdir]
  };
 
 export:([
-    checkTabExistence; checkColFiles; checkDotDEquality; checkFlatEnums;
+    checkTabExistence; checkColFiles; checkDotDEquality; checkFlatEnums; checkEnumDomains; checkHealth;
     addTab; delTab; renameTab; copyTab; reorderCols;
     addCol; delCol; renameCol; copyCol;
     fnCol; castCol; setAttr; rmAttr;
@@ -741,7 +976,8 @@ check1ColFiles:{[tdir:`s]
     notlistcol: unknown where not unknown like "*#";
     if[count notlistcol; fail[`ECOLFILES] "Unknown column file(s): ","," sv string notlistcol];
     listcol: unknown where unknown like "*#";
-    unknown: (`$-1_' string listcol) except l1;
+    / a nested column c has a c# file and can have a c## file
+    unknown: (`$first each "#" vs/: string listcol) except l1;
     if[count unknown; fail[`ECOLFILES] "Unknown column file(s): ","," sv string unknown]
  }
 
@@ -910,6 +1146,15 @@ rename:{[src:`s;dst:`s]
     logDebug "Moved ", (1_string src), " to ", 1_string dst;
  };
 
+// @brief Move a source file over a destination file. Within a file system the move is a rename, which is atomic:
+// a reader sees either the old or the new file.
+// @param src fileSymbol File to move.
+// @param dst fileSymbol File to replace.
+replace:{[src:`s;dst:`s]
+    runCmd $[isWindows; ("cmd";"/c";"move";"/y"); ("mv";"-f")],convertPath each src,dst;
+    logDebug "Moved ", (1_string src), " over ", 1_string dst;
+ };
+
 // @brief Create a hard link.
 // @param src fileSymbol Existing file.
 // @param dst fileSymbol New name of the file.
@@ -950,7 +1195,7 @@ auxPath:{[area;id;part;tdir]
 // @param part boolean 1b if the paths are of tables in partitions.
 removeAux:{[paths;part]
     runDirs: distinct {[n;p] n {first ` vs x}/ p}[1+part] each paths;
-    {if[pathExists x; rmrf x]; if[0=count key a:first ` vs x; hdel a]} each runDirs;
+    {if[pathExists x; rmrf x]; if[(pathExists a) and 0=count key a:first ` vs x; hdel a]} each runDirs;
  };
 
 // @brief Get all column names from a splayed table.
@@ -1051,6 +1296,59 @@ writeCol:{[tdir:`s;cname:`s;len:`j;default;compparam:`I]
     logDebug "Wrote ", 1_string .Q.dd[tdir;cname];
  };
 
+// @brief Replace the data of a column. The column is written to the staging area, then its files are moved over the
+// old ones, so a failed write leaves the column unchanged. The compression of the column is kept.
+// A simple column is one file, replaced by one move, which is atomic within a file system. A nested column has two
+// or three files, which cannot be replaced in one step: the old files are first hard-linked into the trash area,
+// and if a step fails the files it already changed are put back, so the column is never left with files of the old
+// and the new data.
+// @param part boolean 1b if tdir is in a partition.
+// @param id symbol Run identifier.
+// @param tdir fileSymbol Table directory.
+// @param cname symbol Column name.
+// @param val list New data of the column.
+replaceCol:{[part;id;tdir:`s;cname:`s;val]
+    stage: auxPath[`staging;id;part;tdir];
+    mkdir stage;
+    (.Q.dd[stage;cname], getCompParam .Q.dd[tdir;cname]) set val;
+    new: colFiles[stage;cname];
+    old: colFiles[tdir;cname];
+    if[(enlist cname) ~ distinct new,old; :replace[.Q.dd[stage;cname]; .Q.dd[tdir;cname]]];
+    trash: auxPath[`trash;id;part;tdir];
+    mkdir trash;
+    {[tdir;trash;f] link[.Q.dd[tdir;f]; .Q.dd[trash;f]]}[tdir;trash] each old;
+    / the # files are moved first; # files of the old column that the new data does not have are deleted last,
+    / for example if a nested column became simple
+    steps: (`move,/:reverse new), `delete,/:old except new;
+    / steps run one at a time, so that the files already changed are known if one fails
+    s: 0; e: "";
+    while[(s<count steps) and 0=count e;
+        e: @[{[stage;tdir;step]
+            (op;f): step;
+            $[op ~ `move; replace[.Q.dd[stage;f]; .Q.dd[tdir;f]]; [hdel .Q.dd[tdir;f]; logDebug "Deleted ", 1_string .Q.dd[tdir;f]]];
+            ""}[stage;tdir]; steps s; {x}];
+        if[0=count e; s+: 1]];
+    if[count e;
+        logError "Restoring the old files of ", string[cname], " in ", (1_string tdir), " after: ", e;
+        changed: last each s#steps;
+        {[tdir;trash;f] replace[.Q.dd[trash;f]; .Q.dd[tdir;f]]}[tdir;trash] each changed inter old;
+        {[tdir;f] hdel .Q.dd[tdir;f]}[tdir] each changed except old;
+        'e];
+    {[trash;f] hdel .Q.dd[trash;f]}[trash] each old;
+ };
+
+// @brief Replace a flat table. The table is written to the staging area, then moved over the old file.
+// The compression of the file is kept.
+// @param id symbol Run identifier.
+// @param f fileSymbol File of the flat table.
+// @param t table New content.
+replaceFlat:{[id;f:`s;t]
+    stage: auxPath[`staging;id;0b;f];
+    mkdir first ` vs stage;
+    (stage, getCompParam f) set t;
+    replace[stage;f];
+ };
+
 // @brief Add a column to a splayed table. The column file is written before .d lists it.
 // @param tdir fileSymbol Table directory.
 // @param cname symbol Column name.
@@ -1109,19 +1407,91 @@ checkFnResult:{[newVal;n;cname;loc]
  };
 
 // @brief Apply a function to a single database table.
+// Symbols in the result are enumerated against the sym file of the column in this table directory, see fnColDomain.
+// @param db fileSymbol Path to database root.
+// @param part boolean 1b if tdir is in a partition.
+// @param id symbol Run identifier.
+// @param en dict Sym files and loaded symbols from fnColEnum, empty to write symbols as they are.
+// @param main boolean 1b on the main thread, which can extend the sym file.
 // @param tdir fileSymbol Table directory.
 // @param cname symbol Column name.
 // @param fn function Unary function to apply to the column.
-// @return boolean 1b if the column was rewritten, 0b if fn did not change it.
-fn1Col:{[tdir:`s;cname:`s;fn]
+// @return boolean|symbol 1b if the column was rewritten, 0b if fn did not change it,
+//      `retry if the result has symbols that only the main thread can add to the sym file.
+fn1Col:{[db:`s;part;id;en;main;tdir:`s;cname:`s;fn]
     logInfo "Processing ", 1_string tdir;
     oldAttr:attr oldVal:get tdir,cname;
     newAttr:attr newVal:fn oldVal;
     checkFnResult[newVal; count oldVal; cname; 1_string tdir];
+    if[(0<count en) and isSymCol newVal;
+        d: fnColDomain[en;oldVal;1_string tdir];
+        if[(::) ~ newVal: enumResult[db;d;en`syms;main;newVal]; :`retry];
+        if[not null newAttr; newVal: newAttr#newVal]];
     if[not $[oldAttr~newAttr;not oldVal~newVal;1b]; :0b];
-    (.Q.dd[tdir;cname], getCompParam[.Q.dd[tdir;cname]]) set newVal;
+    replaceCol[part;id;tdir;cname;newVal];
     logInfo "Updated column ", string[cname], " in ", 1_string tdir;
     1b
+ };
+
+// @brief What fnCol needs to enumerate symbols in the results, prepared on the main thread.
+// The sym files that the column is enumerated against in the table directories are loaded, and the fallback if the
+// column is not enumerated in some of them, so that peach threads can enumerate against them without extending them.
+// @param db fileSymbol Path to database root.
+// @param cname symbol Column name.
+// @param tdirs fileSymbols Table directories, the most recent last.
+// @return dict sf: the sym files of the database; fallback: the sym file addCol would choose for the table, or the
+//      EDOMAIN error to signal if it is needed; syms: names of the loaded sym files mapped to their symbols.
+fnColEnum:{[db:`s;cname:`s;tdirs]
+    sf: symFiles db;
+    fb: @[pickDomain[db;([domain:`; domaincheck:1b]);]; tabDomains[db;last tdirs]; {x}];
+    hd: {[sf;cname;tdir] firstDomain[get tdir,cname] inter sf}[sf;cname] each tdirs;
+    ld: distinct raze hd;
+    / fb is a string if it is an error
+    if[-11h ~ type fb; if[(fb in sf) and any 0=count each hd; ld: distinct ld, fb]];
+    ([sf; fallback: fb; syms: ld!get each .Q.dd[db;] each ld])
+ };
+
+// @brief The domain of a column, from the type of a simple column or the first item at each level of a nested one.
+// It is enough to choose the sym files to load: an item enumerated against another one makes fnColDomain fail anyway,
+// and a partition whose sym file is not loaded, for example after an untyped empty first item, is processed again on
+// the main thread. Only the header of a simple column is read.
+// @param c any Column data.
+// @return symbols The domain name, or empty if the column is not enumerated.
+firstDomain:{[c]
+    t: type c;
+    if[abs[t] within 20 76; :enlist key c];
+    if[(t in 0 77h) and 0<count c; :.z.s first c];
+    `$()
+ };
+
+// @brief Sym file to enumerate the symbols of a fnCol result against: the one the column is enumerated against in
+// this table directory, so that a partition keeps its sym file, or the fallback if the column is not enumerated.
+// @param en dict From fnColEnum.
+// @param oldVal any Column data in the table directory.
+// @param loc string Table directory, for the error message.
+// @return symbol|string The sym file, or the EDOMAIN error to signal.
+fnColDomain:{[en;oldVal;loc]
+    d: allDomains[oldVal] inter en`sf;
+    if[1<count d; :"EDOMAIN: Column in ", loc, " is enumerated against several sym files: ", ", " sv string d];
+    $[count d; first d; en`fallback]
+ };
+
+// @brief Enumerate a list of symbols, or a list of symbol vectors, against a sym file.
+// A peach thread cannot extend a sym file: it looks the symbols up in the loaded content of the sym file.
+// @param db fileSymbol Path to database root.
+// @param d symbol|string Sym file from fnColDomain, or the error to signal.
+// @param syms dict Names of the loaded sym files mapped to their symbols.
+// @param main boolean 1b on the main thread, which enumerates against the sym file and extends it.
+// @param v symbols|list Result of the fnCol function.
+// @return enum|list The enumerated result, or (::) if the sym file is not loaded or lacks some of v.
+enumResult:{[db:`s;d;syms;main;v]
+    if[10h ~ type d; 'd];
+    if[main; :.Q.ens[db;([] c: v);d]`c];
+    if[not d in key syms; :(::)];
+    s: syms d;
+    i: $[11h=type v; s?v; s?/:v];
+    if[any count[s]=raze i; :(::)];
+    $[11h=type v; d!i; d!/:i]
  };
 
 

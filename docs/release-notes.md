@@ -2,6 +2,25 @@
 
 _This document provides the version history of the KDB-X DBmaint Module, detailing released versions, fixes, and improvements._
 
+## 4.0.0
+
+**Release Date**: 2026-12-14
+
+### Fixes and Improvements
+
+- `addCol` enumerates a symbol default against the sym file of the table, instead of always against `sym`. See [Choosing the sym file](reference.md#choosing-the-sym-file).
+- `addTab` and `addCol` fail with `EDOMAIN` instead of creating a `sym` file in a database that has sym files but none named `sym`, and `addCol` fails if the given domain differs from that of the table. Set the new option `domaincheck` to `0b` to skip these checks.
+- `addTab` no longer writes enumerations of the schema as they are: their indexes refer to the domain in memory, which need not match the sym file on disk. They are enumerated against the chosen sym file, or written as symbols to a flat table. Foreign keys are kept.
+- `plan` reports the `EDOMAIN` conflicts of `addTab` and `addCol`, and names the sym file they would enumerate against.
+- `fnCol` and `castCol` enumerate a result of symbols against the sym file of the column in each partition, instead of writing plain symbols to a splayed or partitioned table. A column that is not enumerated gets the sym file `addCol` would choose. `setAttr` and `rmAttr` keep the representation of the column. See [`fnCol`](reference.md#fncol).
+- `fnCol`, `castCol`, `setAttr` and `rmAttr` write the new column to the staging directory and move it over the old one, so a failed write leaves the column unchanged. For a nested column, the old files are kept in the trash directory and moved back if a move fails. See [Order of operations](reference.md#order-of-operations).
+- New health check `checkEnumDomains`: a column enumerated against different sym files in different partitions, which makes queries treat the same symbol as different values. See [Health Check Functions](reference.md#health-check-functions).
+- New function `checkHealth`: runs all health checks on every table, or on the given tables, and returns a table of results instead of failing on the first problem. Pass `` `checkEnumDomains `` in its `exclude` parameter to skip the check that reads the whole database. See [`checkHealth`](reference.md#checkhealth).
+- `checkColFiles` and `checkDotDEquality` skip the partitions without the table, which `checkTabExistence` reports, instead of failing with an OS error.
+- `plan` supports `fixFlatEnums`.
+- Fix: `addCol` on a flat table rewrote it uncompressed unless `compparam` was given. It now keeps the compression of the file unless `compparam` is given.
+- Fix: `checkColFiles`, and the warnings of `plan`, reported the `##` file of a nested enumerated column as an unknown column file.
+
 ## 3.1.0
 
 **Release Date**: 2026-12-13

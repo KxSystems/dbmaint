@@ -153,6 +153,103 @@ t.before[{.dbt.init`flat}]
 
 t.assertFalse[{.dbt.m.checkColFiles[.dbt.db; `master]}; ([name: "not applicable to flat tables"])]
 
+// A nested column of enumerations has a c# and a c## file.
+t.feature`checkColFilesNestedEnum
+t.before[{.dbt.initDomains[]}]
+
+t.assertTrue[{.dbt.m.checkColFiles[.dbt.db; `t]}; ([name: "nested enumerated columns"])]
+t.assertError[{
+    .dbt.copy[.Q.dd[.dbt.db;`2026.01.01`t,`$"n##"]; .Q.dd[.dbt.db;`2026.01.01`t,`$"foo##"]];
+    .dbt.m.checkColFiles[.dbt.db; `t]};
+  "ECOLFILES: Unknown column file(s): foo"; ([name: "unknown ## file"])]
+
+// ref is enumerated against dom1, t has a nested column with items enumerated against dom1 and dom2.
+t.feature`checkEnumDomains
+t.before[{.dbt.initDomains[]}]
+
+t.assertTrue[{.dbt.m.checkEnumDomains[.dbt.db; `ref]}; ([name: "splayed table"])]
+t.assertTrue[{.dbt.m.checkEnumDomains[.dbt.db; `u]}; ([name: "a missing sym file counts as one sym file"])]
+t.assertFalse[{.dbt.m.checkEnumDomains[.dbt.db; `fl]}; ([name: "not applicable to flat tables"])]
+t.assertError[{.dbt.m.checkEnumDomains[.dbt.db; `t]};
+  "EMIXEDDOMAIN: Column(s) enumerated against several sym files: m (dom1, dom2)";
+  ([name: "items of a nested column enumerated against different sym files"])]
+t.assertError[{
+    .dbt.withDomains[`dom1`dom2`kt!(`a`b`c`d; `p`q`r`s; ([k: `x`y] v: 1 2))] {
+        .Q.dd[.dbt.db;`2026.01.01`v`] set ([] s: `dom1$`a`b; f: `kt$`x`y);
+        .Q.dd[.dbt.db;`2026.01.02`v`] set ([] s: `dom2$`p`q; f: `kt$`y`y)};
+    .dbt.m.checkEnumDomains[.dbt.db; `v]};
+  "EMIXEDDOMAIN: Column(s) enumerated against several sym files: s (dom1, dom2)";
+  ([name: "partitions enumerated against different sym files, foreign keys are left out"])]
+
+// initDomains: fl and kt are flat, ref splayed, t and u partitioned. fl has an enumerated column, u is missing from
+// 2026.01.02 and a nested column of t is enumerated against dom1 and dom2.
+t.feature`checkHealth
+t.before[{.dbt.initDomains[]}]
+.dbt.status:{[r;c;tn] first exec status from r where check=c, table=tn};
+
+t.assertMatch[{exec distinct table from .dbt.m.checkHealth[.dbt.db] where not null table}; `fl`kt`ref`t`u;
+  ([name: "every table, sym files are not tables"])]
+t.assertMatch[{
+    r: .dbt.m.checkHealth .dbt.db;
+    .dbt.status[r;;]'[`checkFlatEnums`checkTabExistence`checkEnumDomains`checkDotDEquality`checkColFiles`checkEnumDomains;``u`t`ref`fl`ref]};
+  `fail`fail`fail`na`na`ok;
+  ([name: "each check reports its status"])]
+t.assertMatch[{r: .dbt.m.checkHealth[.dbt.db;`u]; .dbt.status[r;;`u] each `checkColFiles`checkDotDEquality`checkEnumDomains};
+  `ok`ok`ok;
+  ([name: "a partition without the table is only reported by checkTabExistence"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.checkColFiles[.dbt.db;`nope]}; "ENOTFOUND: "]}; ([name: "checkColFiles fails for a table in no partition"])]
+t.assertTrue[{
+    r: .dbt.m.checkHealth .dbt.db;
+    / like does not take two * wildcards
+    (all {(x like "E*") and 0<count ss[x;": "]} each exec detail from r where status=`fail) and
+        all 0<count each exec detail from r where status=`na};
+  ([name: "a failure has the error of the check, a check that does not apply has the reason"])]
+t.assertMatch[{
+    r: .dbt.m.checkHealth[.dbt.db;();`checkEnumDomains];
+    (`checkEnumDomains in r`check; count r)};
+  (0b; 1+3*5);
+  ([name: "exclude a check"])]
+t.assertMatch[{distinct .dbt.m.checkHealth[.dbt.db;`ref;`checkFlatEnums`checkEnumDomains]`check};
+  `checkTabExistence`checkColFiles`checkDotDEquality;
+  ([name: "exclude a list of checks, checkFlatEnums included"])]
+t.assertMatch[{select check, table from .dbt.m.checkHealth[.dbt.db;`t]};
+  ([] check: `checkFlatEnums`checkTabExistence`checkColFiles`checkDotDEquality`checkEnumDomains; table: ``t`t`t`t);
+  ([name: "one table"])]
+t.assertMatch[{distinct .dbt.m.checkHealth[.dbt.db;`ref`t]`table}; ``ref`t; ([name: "a list of tables"])]
+t.assertError[{.dbt.m.checkHealth[.dbt.db;();`checkNothing]}; "EARGS: Unknown health check(s): checkNothing";
+  ([name: "unknown health check"])]
+t.assertError[{.dbt.m.checkHealth[.dbt.db;();();1]}; "EARGS: one to three parameters must be passed to checkHealth";
+  ([name: "wrong number of parameters"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.checkHealth .Q.dd[.dbt.db;`nodb]}; "ENOTFOUND: "]}; ([name: "database does not exist"])]
+
+t.feature`checkHealthClean
+t.before[{.dbt.init`splayed}]
+
+t.assertTrue[{all .dbt.m.checkHealth[.dbt.db][`status] in `ok`na}; ([name: "a generated database passes"])]
+t.assertMatch[{exec distinct table from .dbt.m.checkHealth[.dbt.db] where not null table}; `daily`master`trade;
+  ([name: "every table of a generated database, the dictionary exnames is not a table"])]
+
+t.feature`planFixFlatEnums
+t.before[{.dbt.initDomains[]}]
+
+t.assertMatch[{select path, status, detail from .dbt.m.plan[`fixFlatEnums; enlist .dbt.db]};
+  ([] path: enlist .Q.dd[.dbt.db;`fl]; status: enlist `ok; detail: enlist "columns s");
+  ([name: "one row per flat table, foreign keys are left out"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.checkFlatEnums .dbt.db}; "EFLATENUM: "]}; ([name: "plan does not change the database"])]
+t.assertMatch[{.dbt.m.plan[`fixFlatEnums; (.dbt.db;`x)]`status}; enlist `conflict; ([name: "wrong number of parameters"])]
+t.assertMatch[{
+    .dbt.rmrf .Q.dd[.dbt.db;`dom2];
+    r: .dbt.m.plan[`fixFlatEnums; enlist .dbt.db];
+    (r`status; r`detail)};
+  (enlist `conflict; enlist "ENOTFOUND: Sym file(s) not found: dom2");
+  ([name: "missing sym file"])]
+t.assertMatch[{
+    .Q.dd[.dbt.db;`dom2] set `p`q`r`s;
+    .dbt.m.fixFlatEnums .dbt.db;
+    .dbt.m.plan[`fixFlatEnums; enlist .dbt.db]`action};
+  enlist "nothing to do: no flat table has an enumerated column";
+  ([name: "nothing to do after fixFlatEnums"])]
+
 
 t.feature`checkDotDEquality
 t.before[{.dbt.init`splayed}]
@@ -341,6 +438,60 @@ t.assertMatch[{
   ([name: "compressed partitioned table"])]
 
 
+// Sym files dom1 and dom2, no sym file named sym.
+t.feature`addTabDomain
+t.before[{.dbt.initDomains[]}]
+
+t.assertTrue[{.dbt.errPrefix[{.dbt.m.addTab[.dbt.db; `new; ([] s:`a`b); `splayed]};
+    "EDOMAIN: No sym file named sym, pass a domain or set domaincheck to 0b. Sym files found: dom1, dom2"]};
+  ([name: "no domain and no sym file named sym"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.addTab[.dbt.db; `new; ([] s:`a`b); `partitioned]}; "EDOMAIN: "]};
+  ([name: "partitioned table, no domain and no sym file named sym"])]
+t.assertMatch[{.dbt.m.addTab[.dbt.db; `nosyms; ([] a: 1 2); `splayed]; key .dbt.db};
+  `2026.01.01`2026.01.02`dom1`dom2`fl`kt`nosyms`ref;
+  ([name: "a table without symbol columns needs no domain"])]
+t.assertMatch[{
+    .dbt.m.addTab[.dbt.db; `new; ([] s:`a`x); `splayed; ([domain: `dom1])];
+    f: get .Q.dd[.dbt.db;`new`s];
+    (key f; value f; get .Q.dd[.dbt.db;`dom1])};
+  (`dom1; `a`x; `a`b`c`d`x);
+  ([name: "a given domain is used"])]
+t.assertMatch[{
+    .dbt.withDomains[`dom1`kt!(`a`b`c`d; ([k: `x`y] v: 1 2))] {
+        .dbt.m.addTab[.dbt.db; `fl2; ([] s: `dom1$`b`c; f: `kt$`y`x; n: (`dom1$`a`b; `dom1$())); `flat]};
+    r: get .Q.dd[.dbt.db;`fl2];
+    (r`s; key r`f; r`n)};
+  (`b`c; `kt; (`a`b; `symbol$()));
+  ([name: "flat table: enumerations become symbols, foreign keys are kept"])]
+t.assertMatch[{
+    .dbt.withDomains[enlist[`dom2]!enlist `s`r`q`p] {
+        .Q.dd[.dbt.db;`dom2] set `p`q`r`s;
+        .dbt.m.addTab[.dbt.db; `en; ([] s: `dom2$`p`s); `splayed; ([domain: `dom2])]};
+    f: "j"$get .Q.dd[.dbt.db;`en`s];
+    (f; get[.Q.dd[.dbt.db;`dom2]] f)};
+  (0 3; `p`s);
+  ([name: "data enumerated in memory is enumerated against the sym file"])]
+t.assertMatch[{
+    .dbt.m.addTab[.dbt.db; `unchecked; ([] s:`a`b); `splayed; ([domaincheck: 0b])];
+    (key get .Q.dd[.dbt.db;`unchecked`s]; get .Q.dd[.dbt.db;`sym])};
+  (`sym; `a`b);
+  ([name: "domaincheck 0b enumerates against sym"])]
+t.assertMatch[{
+    .dbt.m.addTab[.dbt.db; `withsym; ([] s:`c`a); `splayed];
+    (key get .Q.dd[.dbt.db;`withsym`s]; get .Q.dd[.dbt.db;`sym])};
+  (`sym; `a`b`c);
+  ([name: "sym is used once it exists"])]
+
+t.feature`addTabDomainEmpty
+t.before[{.dbt.rmrf .dbt.db; .dbt.os.mkdir .dbt.db}]
+
+t.assertMatch[{
+    .dbt.m.addTab[.dbt.db; `new; ([] s:`a`b); `splayed];
+    (key get .Q.dd[.dbt.db;`new`s]; get .Q.dd[.dbt.db;`sym])};
+  (`sym; `a`b);
+  ([name: "a database without sym files gets sym"])]
+
+
 t.feature`delTab
 t.before[{.dbt.init`flat}]
 
@@ -435,6 +586,14 @@ t.assertError[{.dbt.m.addCol[.dbt.db;`master;`newCol;0]};
   "EEXIST: Column newCol already exists in master"; ([name: "existing column"])]
 t.assertError[{.dbt.m.addCol[.dbt.db;`master;`newCol]};
   "EARGS: four or five parameters must be passed to addCol"; ([name: "wrong number of parameters"])]
+t.assertMatch[{
+    f: .Q.dd[.dbt.db;`master];
+    (f;17;2;6) set get f;
+    .dbt.m.addCol[.dbt.db;`master;`comprCol;0];
+    -3 sublist value -21!f};
+  2 17 6i; ([name: "the flat table keeps its compression"])]
+t.assertMatch[{.dbt.m.addCol[.dbt.db;`master;`plainCol;0;([compparam: 0 0 0])]; -21!.Q.dd[.dbt.db;`master]};
+  ([]); ([name: "a given compparam replaces the compression of the flat table"])]
 
 t.feature`addColSplay
 t.before[{.dbt.init`flat; .dbt.colNames: .dbt.m.listCols[.dbt.db;`daily]}]
@@ -477,6 +636,45 @@ t.assertMatch[{
     last lines where lines like "info Added column *"};
   "info Added column orderCol to ", 1_string .Q.dd[.dbt.db; .dbt.end,`trade];
   ([name: "most recent partition is changed last"])]
+
+// ref is enumerated against dom1, t against dom1 and dom2. No sym file named sym.
+t.feature`addColDomain
+t.before[{.dbt.initDomains[]}]
+
+t.assertMatch[{
+    .dbt.m.addCol[.dbt.db;`ref;`c;`zz];
+    (key get .Q.dd[.dbt.db;`ref`c]; last get .Q.dd[.dbt.db;`dom1])};
+  (`dom1; `zz);
+  ([name: "the sym file of the table is used"])]
+t.assertTrue[{.dbt.errPrefix[{.dbt.m.addCol[.dbt.db;`t;`c;`zz]};
+    "EDOMAIN: Table is enumerated against several sym files: dom1, dom2. Pass a domain or set domaincheck to 0b"]};
+  ([name: "table enumerated against several sym files"])]
+t.assertTrue[{.dbt.errPrefix[{.dbt.m.addCol[.dbt.db;`t;`c;`zz;([domain: `sym])]};
+    "EDOMAIN: Table is enumerated against dom1, dom2, not sym. Set domaincheck to 0b to use sym"]};
+  ([name: "a given domain differs from that of the table"])]
+t.assertMatch[{
+    .dbt.m.addCol[.dbt.db;`t;`d2;`zz;([domain: `dom2])];
+    {key get x,`d2} each .Q.dd[.dbt.db;] each `2026.01.01`2026.01.02,\:`t};
+  `dom2`dom2;
+  ([name: "a given domain of the table is used"])]
+t.assertMatch[{.dbt.m.addCol[.dbt.db;`t;`num;0]; {get x,`num} each .Q.dd[.dbt.db;] each `2026.01.01`2026.01.02,\:`t};
+  (0 0; 0 0);
+  ([name: "a column that is not a symbol needs no domain"])]
+t.assertMatch[{
+    .dbt.withDomains[enlist[`dom1]!enlist `a`b`c`d] {.dbt.m.addCol[.dbt.db;`fl;`e;`dom1$`b]};
+    get[.Q.dd[.dbt.db;`fl]]`e};
+  `b`b;
+  ([name: "an enumerated default is written as a symbol to a flat table"])]
+t.assertMatch[{
+    .dbt.m.addCol[.dbt.db;`t;`s0;`zz;([domain: `other; domaincheck: 0b])];
+    (key get .Q.dd[.dbt.db;`2026.01.02`t`s0]; get .Q.dd[.dbt.db;`other])};
+  (`other; enlist `zz);
+  ([name: "domaincheck 0b uses the given domain"])]
+t.assertMatch[{
+    .dbt.m.addCol[.dbt.db;`t;`s1;`zz;([domaincheck: 0b])];
+    key get .Q.dd[.dbt.db;`2026.01.02`t`s1]};
+  `sym;
+  ([name: "domaincheck 0b without a domain uses sym"])]
 
 t.feature`addColPartFailure
 // The failure is a read-only directory. A process that ignores permissions (root, for example in CI) can write
@@ -990,8 +1188,155 @@ t.assertMatch[{
   (3#enlist `a`b; `2026.01.01`2026.01.02`2026.01.03`flat);
   ([name: "plan does not change the database"])]
 
+// plan chooses the sym file with the same checks as addTab and addCol.
+t.feature`planDomain
+t.before[{.dbt.initDomains[]}]
+
+t.assertMatch[{r: .dbt.m.plan[`addTab; (.dbt.db;`new;([] s:`a`b);`splayed)]; (r`status; all r[`detail] like "EDOMAIN: *")};
+  (enlist `conflict; 1b); ([name: "addTab plan reports a missing domain"])]
+t.assertMatch[{.dbt.m.plan[`addTab; (.dbt.db;`new;([] s:`a`b);`partitioned;([domain: `dom2]))]`detail};
+  2#enlist "enumerates symbols against dom2"; ([name: "addTab plan names the given domain"])]
+t.assertMatch[{.dbt.m.plan[`addTab; (.dbt.db;`new;([] s:`a`b);`flat)]`detail};
+  enlist ""; ([name: "addTab plan of a flat table enumerates nothing"])]
+t.assertMatch[{.dbt.m.plan[`addCol; (.dbt.db;`ref;`c;`zz)]`detail};
+  enlist "enumerates symbols against dom1"; ([name: "addCol plan names the sym file of the table"])]
+t.assertMatch[{r: .dbt.m.plan[`addCol; (.dbt.db;`t;`c;`zz)]; (r`status; all r[`detail] like "EDOMAIN: *")};
+  (enlist `conflict; 1b); ([name: "addCol plan reports several sym files"])]
+t.assertMatch[{.dbt.m.plan[`addCol; (.dbt.db;`ref;`c;0)]`detail};
+  enlist ""; ([name: "addCol plan of a column that is not a symbol"])]
+t.assertMatch[{.dbt.m.plan[`addCol; (.dbt.db;`t;`s;`zz;([domain: `dom1]))]`status};
+  `conflict`conflict; ([name: "addCol plan still reports an existing column"])]
+
 
 // fnCol writes only a list with the count of the column, and evaluates the function once.
+// fnCol enumerates symbols in the result against the sym file of the column.
+// t is enumerated against dom1 and dom2, u only against dom1. The functions resolve the enumerations with value,
+// so dom1 is defined while they run. With secondary threads, new symbols are added on the main thread.
+t.feature`fnColEnum
+t.before[{
+    .dbt.rmrf .dbt.db;
+    .dbt.withDomains[`dom1`dom2!(`a`b`c;`p`q)] {
+        {.Q.dd[.dbt.db;x,`t`] set ([] s: `p#`dom1$`a`a`b; c: ("ab";"cd";"ab"); n: (`dom1$`a`b; `dom1$enlist`c; `dom1$()); o: `dom2$`p`q`p)} each `2026.01.01`2026.01.02;
+        {.Q.dd[.dbt.db;x,`u`] set ([] s: `dom1$`a`b; c: ("xx";"yy"))} each `2026.01.01`2026.01.02}}]
+.dbt.dom1:{[f] .dbt.withDomains[enlist[`dom1]!enlist get .Q.dd[.dbt.db;`dom1]] f};
+.dbt.symCol:{[p;c] f: get .Q.dd[.dbt.db;p,c]; (key f; get[.Q.dd[.dbt.db;key f]] "j"$f; attr f)};
+
+t.assertMatch[{
+    .dbt.dom1 {.dbt.m.fnCol[.dbt.db;`t;`s;{`p#upper value x}]};
+    (.dbt.symCol[`2026.01.02`t;`s]; get .Q.dd[.dbt.db;`dom1])};
+  ((`dom1; `A`A`B; `p); `a`b`c`A`B);
+  ([name: "new symbols are added to the sym file of the column"])]
+t.assertMatch[{
+    .dbt.dom1 {.dbt.m.fnCol[.dbt.db;`t;`s;{`p#lower value x}]};
+    (.dbt.symCol[`2026.01.01`t;`s]; get .Q.dd[.dbt.db;`dom1])};
+  ((`dom1; `a`a`b; `p); `a`b`c`A`B);
+  ([name: "symbols of the sym file are enumerated in every partition"])]
+t.assertMatch[{.dbt.dom1 {.dbt.m.fnCol[.dbt.db;`t;`s;value]}}; `symbol$();
+  ([name: "a result with the same symbols does not change the column"])]
+t.assertMatch[{
+    .dbt.dom1 {.dbt.m.fnCol[.dbt.db;`t;`n;{reverse each value each x}]};
+    f: get .Q.dd[.dbt.db;`2026.01.01`t`n];
+    (key first f; get[.Q.dd[.dbt.db;`dom1]] "j"$f)};
+  (`dom1; (`b`a; enlist `c; `symbol$()));
+  ([name: "nested column"])]
+t.assertTrue[{.dbt.errPrefix[{.dbt.m.castCol[.dbt.db;`t;`c;`]};
+    "EDOMAIN: Table is enumerated against several sym files: dom1, dom2. Pass a domain or set domaincheck to 0b"]};
+  ([name: "a column that is not enumerated, in a table enumerated against several sym files"])]
+t.assertMatch[{.dbt.m.castCol[.dbt.db;`u;`c;`]; .dbt.symCol[`2026.01.02`u;`c]};
+  (`dom1; `xx`yy; `);
+  ([name: "a column that is not enumerated gets the sym file of the table"])]
+t.assertMatch[{
+    p: .Q.dd[.dbt.db;`2026.01.01`u`s];
+    (p;17;2;6) set get p;
+    .dbt.m.setAttr[.dbt.db;`u;`s;`g];
+    (attr get p; -3 sublist value -21!p)};
+  (`g; 2 17 6i);
+  ([name: "the rewritten column keeps its compression"])]
+t.assertMatch[{
+    .dbt.dom1 {.dbt.m.fnCol[.dbt.db;`t;`n;{count each x}]};
+    (get .Q.dd[.dbt.db;`2026.01.01`t`n]; .dbt.m.checkColFiles[.dbt.db;`t])};
+  (2 1 0; 1b);
+  ([name: "the # files of a nested column that became simple are deleted"])]
+t.assertTrue[{.dbt.noAux .dbt.db}; ([name: "staging area is removed"])]
+
+// Each partition keeps the sym file its column is enumerated against: 2026.01.01 dom1, 2026.01.02 dom2.
+t.feature`fnColEnumPerPartition
+t.before[{
+    .dbt.rmrf .dbt.db;
+    .dbt.withDomains[`dom1`dom2!(`a`b;`a`b)] {
+        .Q.dd[.dbt.db;`2026.01.01`t`] set ([] s: `dom1$`a`b);
+        .Q.dd[.dbt.db;`2026.01.02`t`] set ([] s: `dom2$`a`b)}}]
+.dbt.doms:{[f] .dbt.withDomains[`dom1`dom2!get each .Q.dd[.dbt.db;] each `dom1`dom2] f};
+.dbt.partDoms:{{key get x,`t`s} each .Q.dd[.dbt.db;] each `2026.01.01`2026.01.02};
+
+t.assertMatch[{(.dbt.doms {.dbt.m.fnCol[.dbt.db;`t;`s;value]}; .dbt.partDoms[])}; (`symbol$(); `dom1`dom2);
+  ([name: "a result with the same symbols does not move a partition to another sym file"])]
+// peach threads cannot update globals, so each call writes a file
+t.assertMatch[{
+    .dbt.rmrf d: hsym `$(1_string .dbt.db),"_calls";
+    .dbt.doms {[d;y] .dbt.m.fnCol[.dbt.db;`t;`s;{[d;x] .Q.dd[d;`$string rand 0Ng] set 1; value x}[d]]}[d];
+    n: count key d;
+    .dbt.rmrf d;
+    n};
+  2; ([name: "the function is called once per partition if the sym files of all partitions have its symbols"])]
+t.assertMatch[{
+    .dbt.doms {.dbt.m.fnCol[.dbt.db;`t;`s;{upper value x}]};
+    (.dbt.partDoms[]; get each .Q.dd[.dbt.db;] each `dom1`dom2)};
+  (`dom1`dom2; (`a`b`A`B; `a`b`A`B));
+  ([name: "new symbols are added to the sym file of each partition"])]
+
+// The first row of the nested column is enumerated against dom1, the second against dom2.
+t.feature`addColNestedDomains
+t.before[{
+    .dbt.rmrf .dbt.db;
+    .dbt.withDomains[`dom1`dom2!(`a`b;`p`q)] {.Q.dd[.dbt.db;`2026.01.01`t`] set ([] n: (`dom1$`a`b; `dom2$enlist`p))}}]
+
+t.assertTrue[{.dbt.errPrefix[{.dbt.m.addCol[.dbt.db;`t;`c;`x]};
+    "EDOMAIN: Table is enumerated against several sym files: dom1, dom2. Pass a domain or set domaincheck to 0b"]};
+  ([name: "every row of a nested column is read"])]
+
+// A splayed table has one table directory, so fnCol processes it on the main thread, with or without secondary threads.
+t.feature`fnColCallsOnce
+t.before[{
+    .dbt.rmrf .dbt.db;
+    .dbt.calls: 0;
+    .dbt.withDomains[enlist[`dom1]!enlist `a`b`c] {.Q.dd[.dbt.db;`t`] set ([] s: `dom1$`a`b; v: 0 1)}}]
+
+t.assertMatch[{
+    .dbt.m.fnCol[.dbt.db;`t;`v;{.dbt.calls+:1; `a`b x}];
+    f: get .Q.dd[.dbt.db;`t`v];
+    (.dbt.calls; key f; get[.Q.dd[.dbt.db;`dom1]] "j"$f)};
+  (1; `dom1; `a`b);
+  ([name: "the function is called once for a column that is not enumerated"])]
+
+// setAttr and rmAttr keep the representation of a column of plain symbols, written by an earlier version.
+t.feature`attrPlainSymbols
+t.before[{
+    .dbt.rmrf .dbt.db;
+    .Q.dd[.dbt.db;`mysym] set enlist `a;
+    .Q.dd[.dbt.db;`t`s] set `a`a`b;
+    .Q.dd[.dbt.db;`t`.d] set enlist `s}]
+
+t.assertMatch[{.dbt.m.setAttr[.dbt.db;`t;`s;`g]; {(type x; attr x)} get .Q.dd[.dbt.db;`t`s]}; (11h; `g);
+  ([name: "setAttr does not enumerate"])]
+t.assertMatch[{.dbt.m.rmAttr[.dbt.db;`t;`s]; {(type x; attr x)} get .Q.dd[.dbt.db;`t`s]}; (11h; `);
+  ([name: "rmAttr does not enumerate"])]
+
+// A file in place of the staging area makes the write fail before any column file is replaced.
+t.feature`fnColStagingFailure
+t.before[{
+    .dbt.rmrf .dbt.db;
+    {.Q.dd[.dbt.db;x,`t`] set ([] a: 1 2)} each `2026.01.01`2026.01.02;
+    .Q.dd[.dbt.db;`flat] set ([] a: 1 2);
+    .Q.dd[.dbt.db;`$"dbmaint.staging$"] set 0}]
+t.after[{.dbt.rmrf .Q.dd[.dbt.db;`$"dbmaint.staging$"]}]
+
+t.assertTrue[{10h ~ type .dbt.err {.dbt.m.fnCol[.dbt.db;`t;`a;neg]}}; ([name: "fnCol fails"])]
+t.assertMatch[{{get x,`t`a} each .Q.dd[.dbt.db;] each `2026.01.01`2026.01.02}; (1 2; 1 2); ([name: "the columns are unchanged"])]
+t.assertTrue[{10h ~ type .dbt.err {.dbt.m.fnCol[.dbt.db;`flat;`a;neg]}}; ([name: "fnCol on a flat table fails"])]
+t.assertMatch[{get .Q.dd[.dbt.db;`flat]}; ([] a: 1 2); ([name: "the flat table is unchanged"])]
+
+
 t.feature`fnColResult
 t.before[{
     .dbt.rmrf .dbt.db;

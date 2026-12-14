@@ -56,7 +56,9 @@ q)dbmaint.renameCol[`:db;`trade;`size;`price]
 | `ECOLFILES` | Column files do not match the column order file (`.d`). Health checks only. |
 | `EDOTD` | Column order files differ between partitions. Health checks only. |
 | `EFLATENUM` | A flat table has a column enumerated against a sym file. Health checks only. |
+| `EMIXEDDOMAIN` | A column is enumerated against several sym files. Health checks only. |
 | `ETYPE` | A file named as a sym file is not a symbol list. |
+| `EDOMAIN` | `addTab` or `addCol` cannot choose the sym file to enumerate symbols against, or the given one differs from that of the table. See [Choosing the sym file](#choosing-the-sym-file). |
 | `ELOGGER` | The logger passed to `setLogger` is not valid. |
 | `ECMD` | An external command (copy or move) failed. The description includes its error output. |
 | OS error code, for example `ENOENT` or `EACCES` | A file system call of the [OS module](https://code.kx.com/kdb-x/modules/os/os.html#file-system-functions) failed. The code is the one the OS module reports, so it can differ between platforms. |
@@ -153,9 +155,19 @@ The staging and trash directories are `dbmaint.staging$` and `dbmaint.trash$` in
 | `addMissingCols` | In each partition, write all missing column files, then replace `.d` once. The most recent partition last. |
 | `delCol` | Remove the column from `.d` in every partition, the most recent partition first. Then delete the column files. |
 | `renameCol` | Hard-link the column file(s) under the new name in every partition. Then rename the column in `.d` in every partition. Then delete the old names. |
-| `fnCol`, `castCol`, `setAttr`, `rmAttr` | Replace the column file in each partition with `set`. |
+| `fnCol`, `castCol`, `setAttr`, `rmAttr` | In each partition, write the new column to the staging directory, then move its file over the old one. A nested column has two or three files, which are moved one after another, the `#` files first: the old files are hard-linked into the trash directory first, and the files already changed are put back if a step fails. |
 
-Changes to flat tables replace a single file with `set`, which is atomic.
+Changes to flat tables replace a single file with `set`, which is atomic. `fnCol`, `castCol`, `setAttr` and `rmAttr` write the new file to the staging directory and move it over the old one.
+
+!!! warning "Nested columns in `fnCol`, `castCol`, `setAttr` and `rmAttr`"
+    The files of a nested column cannot be replaced in one step. If a move fails, DBMaint puts the old files back and the column is unchanged. If the process is killed between two moves, the column has files of the old and the new data and cannot be read. A process that queries the column while the files are moved can also read a mix of both, so stop or pause such processes first.
+
+    To restore a column after the process was killed, use the old files that DBMaint kept in `dbmaint.trash$/<run>/<partition>/<table>` (`dbmaint.trash$/<run>/<table>` for a splayed table):
+
+    1. Move each file there over the file of the same name in the table directory.
+    2. Delete the `#` and `##` files of the column that the trash directory does not have.
+
+    Do this before you delete `dbmaint.trash$`, which holds the only copy of the old data.
 
 !!! warning "`renameTab` is an exception"
     A table is visible under the name it has in the most recent partition. `renameTab` renames the older partitions first, so if it stops part way, the table is still visible under its old name, but the renamed older partitions are missing from it, and a query that spans them fails or returns incomplete data. Running `renameTab` again fails, because the old name is missing in some partitions and the new name exists in others. To recover, use the log to find the partitions already renamed, then either:
@@ -166,7 +178,7 @@ Changes to flat tables replace a single file with `set`, which is atomic.
     Stop the processes that query the table first, or reload them afterwards.
 
 !!! warning "Not every intermediate state is complete"
-    The order keeps the database loadable, but a stopped change is still incomplete: for example, a column added to only some partitions is not visible yet, and a partitioned table renamed in only some partitions is visible under its old name with gaps. Use the log to find the partitions that were not processed and finish the change. Leftover column files that `.d` does not list are ignored by the loader. Delete them, together with any leftover `dbmaint.staging$` or `dbmaint.trash$` directory, before you run the same call again.
+    The order keeps the database loadable, but a stopped change is still incomplete: for example, a column added to only some partitions is not visible yet, and a partitioned table renamed in only some partitions is visible under its old name with gaps. Use the log to find the partitions that were not processed and finish the change. Leftover column files that `.d` does not list are ignored by the loader. If `fnCol`, `castCol`, `setAttr` or `rmAttr` was stopped and `dbmaint.trash$` holds files of a nested column, first restore the column from them as described above. Then delete the leftover column files, together with any leftover `dbmaint.staging$` or `dbmaint.trash$` directory, before you run the same call again.
 
 !!! note "Databases that are being queried"
     DBMaint deletes the old files (for example the old names of a renamed column) as soon as the new ones are in place. A process that loaded the database before the change may still read the old files, so stop or reload such processes, as described in [changing a database that is being queried](https://code.kx.com/kdb-x/how_to/interact_with_databases/atomicity.html#changing-a-database-that-is-being-queried).
@@ -181,7 +193,7 @@ dbmaint.plan[op;args]
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `op` | `symbol` | `addTab`, `delTab`, `renameTab`, `copyTab`, `reorderCols`, `addCol`, `delCol`, `renameCol`, `copyCol`, `fnCol`, `castCol`, `setAttr`, `rmAttr` or `addMissingCols`. |
+| `op` | `symbol` | `addTab`, `delTab`, `renameTab`, `copyTab`, `reorderCols`, `addCol`, `delCol`, `renameCol`, `copyCol`, `fnCol`, `castCol`, `setAttr`, `rmAttr`, `addMissingCols` or `fixFlatEnums`. |
 | `args` | `list` | The parameters of that function, for example `(`:db;`trade;`side;0b)` for `addCol`. |
 
 The result is a table:
@@ -192,7 +204,7 @@ The result is a table:
 | `path` | The table file or table directory the function would change. |
 | `action` | What the function does there, in order. |
 | `status` | `` `ok ``, `` `warning `` or `` `conflict ``. The function fails if any row is a conflict. A warning is a problem of the table that the function does not check, for example a column file that `.d` does not list, so the function would run. |
-| `detail` | For a conflict, the error the function would signal, with its [error code](#return-values-and-errors). `addMissingCols` lists the columns it would add. |
+| `detail` | For a conflict, the error the function would signal, with its [error code](#return-values-and-errors). `addMissingCols` lists the columns it would add. `addTab` and `addCol` name the sym file they would enumerate symbols against. `fixFlatEnums` lists the enumerated columns of each flat table it would rewrite. |
 
 If no partition is found, the result has a single conflict row with `ENOTFOUND`.
 
@@ -213,18 +225,26 @@ step path                        action                                         
 Use the health check functions on partitioned tables.
 
 - `checkTabExistence`: Checks if a table exists in all partitions of a database.
-- `checkColFiles`: Checks table directories if column order files (`.d`) match column file list.
-- `checkDotDEquality`: Checks all table partitions if column order files (`.d`) are the same.
+- `checkColFiles`: Checks table directories if column order files (`.d`) match column file list. Partitions without the table are skipped (see `checkTabExistence`).
+- `checkDotDEquality`: Checks all table partitions if column order files (`.d`) are the same. Partitions without the table are skipped.
 - `checkFlatEnums`: Checks that no flat table in the database root has a column enumerated against a sym file. See [`checkFlatEnums`](#checkflatenums).
+- `checkEnumDomains`: Checks that each column of a table is enumerated against at most one sym file, in all partitions and in all items of a nested column. A query over partitions enumerated against different sym files treats the same symbol as different values, for example in `select ... by sym`, without an error. It reads every column of the table, so on a large table it takes as long as reading it. Foreign keys are not reported, and partitions without the table are skipped (see `checkTabExistence`).
 
-All health check functions except `checkFlatEnums` accept two parameters:
+To run all of them at once and get a report, use [`checkHealth`](#checkhealth).
+
+All health check functions except `checkFlatEnums` and `checkHealth` accept two parameters:
 
 - path to the database root (string, symbol or file symbol)
 - table name.
 
 `checkFlatEnums` takes only the path to the database root, because it checks every flat table.
 
-They return `1b` if the check passes and signal an error that describes the problem otherwise. `checkColFiles` returns `0b` for flat tables, and `checkDotDEquality` returns `0b` for tables that are not partitioned, because the checks do not apply to them.
+They return `1b` if the check passes and signal an error that describes the problem otherwise. `checkColFiles` and `checkEnumDomains` return `0b` for flat tables, and `checkDotDEquality` returns `0b` for tables that are not partitioned, because the checks do not apply to them.
+
+```q
+q)dbmaint.checkEnumDomains[`:db;`trade]
+'EMIXEDDOMAIN: Column(s) enumerated against several sym files: sym (sym, sym_trade); ex (sym, sym_trade)
+```
 
 Example usages:
 
@@ -238,6 +258,58 @@ dbmaint.checkDotDEquality[`db; `trade]
 
 ```q
 dbmaint.checkFlatEnums`:db
+```
+
+### `checkHealth`
+
+Runs the health checks and reports the result of each, instead of failing on the first problem. `checkFlatEnums` runs once for the database, the other checks once for each table.
+
+```q
+dbmaint.checkHealth[db]
+dbmaint.checkHealth[db;tnames]
+dbmaint.checkHealth[db;tnames;exclude]
+```
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `db` | `string`, `symbol` or `fileSymbol` | Path to the database root. |
+| `tnames` | `symbol` or `symbol[]` | Optional: tables to check. An empty list (default) checks every table: the flat and splayed tables in the database root, and the tables found in any partition, so that a table missing from some partitions is checked too. |
+| `exclude` | `symbol` or `symbol[]` | Optional: names of health checks to leave out, for example `` `checkEnumDomains `` (default: empty list). Fails with `EARGS` for a name that is not a health check. |
+
+!!! warning "`checkEnumDomains` can take long"
+    `checkEnumDomains` reads every column of every table, so on a large database `checkHealth` takes as long as reading the whole database. The other checks read only directories, `.d` files and file headers. Exclude `checkEnumDomains` for a quick check.
+
+The result is a table with one row per check and table:
+
+| Column | Description |
+|--------|-------------|
+| `check` | Name of the health check. |
+| `table` | Table name, null for `checkFlatEnums`. |
+| `status` | `` `ok ``, `` `fail ``, or `` `na `` if the check does not apply to the table, for example `checkDotDEquality` to a splayed table. |
+| `detail` | For `` `fail ``, the error the check signals, with its [error code](#return-values-and-errors). For `` `na ``, the reason. |
+
+```q
+q)dbmaint.checkHealth[`:db;();`checkEnumDomains]
+check             table status detail
+-------------------------------------------------------------------
+checkFlatEnums          ok     ""
+checkTabExistence aref  ok     ""
+checkColFiles     aref  ok     ""
+checkDotDEquality aref  na     "only applies to partitioned tables"
+checkTabExistence trade ok     ""
+checkColFiles     trade ok     ""
+checkDotDEquality trade ok     ""
+q)select check, detail from dbmaint.checkHealth[`:db;`trade] where status=`fail
+check            detail
+--------------------------------------------------------------------------------------------------------------------------
+checkEnumDomains "EMIXEDDOMAIN: Column(s) enumerated against several sym files: sym (sym, sym_trade); ex (sym, sym_trade)"
+```
+
+To fail if any check fails, for example in a scheduled job:
+
+```q
+r:dbmaint.checkHealth[`:db;();`checkEnumDomains]
+if[`fail in r`status; '"health check failed: ", ", " sv string exec check from r where status=`fail]
 ```
 
 ## Table Functions
@@ -260,7 +332,9 @@ dbmaint.addTab[`db;tname;schema;tabletype]
 | `tname`   | `symbol`                   | Table name.                                     |
 | `schema`  | `table`                    | Schema of the new table.                        |
 | `tabletype` | `flat`, `splayed`, `partitioned` | Type of the table. |
-| `opt`  | `dict`                   | Optional: extra parameters. Possible keys<br> - domain (symbol): sym file domain name (default: ``` `sym```).<br> - compparam (triple or dictionary of triples): Compression parameter passed to `set` (default: `0 0 0i`) |
+| `opt`  | `dict`                   | Optional: extra parameters. Possible keys<br> - domain (symbol): sym file to enumerate symbol columns against (default: ``` `sym```, see [Choosing the sym file](#choosing-the-sym-file)).<br> - domaincheck (boolean): fail with `EDOMAIN` if no domain is given and the database has sym files but none named `sym` (default: `1b`).<br> - compparam (triple or dictionary of triples): Compression parameter passed to `set` (default: `0 0 0i`) |
+
+Columns of `schema` that are enumerated against a symbol list in memory are written as symbols to a flat table, and are enumerated against the chosen sym file otherwise. The indexes of an enumeration in memory need not match the sym file of the same name on disk, so they are never written as they are. Foreign keys are kept.
 
 #### Example
 
@@ -275,6 +349,26 @@ Add `master` as a flat table to the database using compression gzip
 ```q
 dbmaint.addTab[`:db;`master; ([] sym:`$(); description:(); cusip:`$()); `flat; ([compparam: 17 2 6])]
 ```
+
+### Choosing the sym file
+
+`addTab` and `addCol` enumerate symbols against a sym file in the database root. Flat tables are not enumerated. Columns can be enumerated against different sym files (see [`.Q.ens`](https://code.kx.com/kdb-x/ref/dotq.html#ens-enumerate-against-domain)), and all partitions of a column must use the same one: a query over partitions enumerated against different sym files treats the same symbol as different values, for example in `select ... by sym`.
+
+The sym file is chosen in this order:
+
+1. The `domain` option, if given. `addCol` fails with `EDOMAIN` if the table is enumerated against other sym files.
+2. For `addCol`, the sym file that the columns of the table are enumerated against, found in its most recent partition. Nested columns are read whole, so that every item counts. It fails with `EDOMAIN` if there are several.
+3. `sym`, if the database has a sym file named `sym` or no sym file at all. It fails with `EDOMAIN` if the database has sym files but none named `sym`, because the database uses a naming that DBMaint cannot guess.
+
+With `domaincheck` set to `0b`, nothing fails: the given domain is used, then the only sym file of the table, then `sym`.
+
+```q
+q)dbmaint.addTab[`:db;`news;([] sym:`a`b; headline:("x";"y"));`partitioned]
+'EDOMAIN: No sym file named sym, pass a domain or set domaincheck to 0b. Sym files found: sym_quote, sym_trade
+q)dbmaint.addTab[`:db;`news;([] sym:`a`b; headline:("x";"y"));`partitioned;([domain:`sym_news])]
+```
+
+Use [`plan`](#preflight) to see the sym file that is chosen.
 
 ### `delTab`
 
@@ -397,7 +491,11 @@ dbmaint.addCol["db";tname;cname;default;opt]
 | `tname`   | `symbol`                   | Table name.                                     |
 | `cname`   | `symbol`                   | Column name.                                    |
 | `default` | `any`                      | Default value for the column.                   |
-| `opt`  | `dict`                   | Optional: extra parameters. Possible keys<br> - domain (symbol): sym file domain name (default: ``` `sym```).<br> - compparam (triple): Compression parameter passed to `set` (default: `0 0 0i`) |
+| `opt`  | `dict`                   | Optional: extra parameters. Possible keys<br> - domain (symbol): sym file to enumerate a symbol default against (default: the sym file of the table, see [Choosing the sym file](#choosing-the-sym-file)).<br> - domaincheck (boolean): fail with `EDOMAIN` if the sym file cannot be chosen, or the given one differs from that of the table (default: `1b`).<br> - compparam (triple): Compression parameter passed to `set` (default: `0 0 0i`) |
+
+A default enumerated against a symbol list in memory is written as a symbol to a flat table, and is enumerated against the chosen sym file otherwise.
+
+A flat table is rewritten with its compression, unless `compparam` is given.
 
 #### Examples
 
@@ -492,6 +590,12 @@ dbmaint.fnCol[`db;tname;cname;fn]
 | `fn`      | `function`                 | Unary function to apply to the column.         |
 | `dates`   | `date\|date[]`             | Optional: date(s) to restrict to. Only for partitioned tables: a flat or splayed table fails with `ETABLETYPE`, because it has no partitions to select. Fails with `ENOTFOUND` if none of the dates is a partition of the table. |
 
+In a splayed or partitioned table, a result of symbols (a symbol list, or a list of symbol lists) is enumerated before it is written, so the column never holds plain symbols. The sym file is chosen in each partition: the one the column is enumerated against there, so a partition keeps its sym file, or, if the column is not enumerated, the one [`addCol`](#addcol) would choose (see [Choosing the sym file](#choosing-the-sym-file)). The call fails with `EDOMAIN` if there is none, or if the items of a nested column are enumerated against several sym files. A result that is already enumerated is written as it is.
+
+Without secondary threads, or for a splayed table, the partitions are processed one at a time and the function is called once for each. With secondary threads they are processed in parallel, and a thread cannot add symbols to a sym file: a partition whose result has symbols that are not yet in the sym file of the column, or whose column is not enumerated, is processed again on the main thread, and the function is called a second time for it.
+
+The function receives the column enumerated. To work with its symbols, as in `{upper value x}`, define the sym file in memory first, for example by loading the database.
+
 #### Examples
 
 Multiply the `price` column in the `trade` table by 2:
@@ -510,6 +614,13 @@ Make the characters in the `alpha` column of the `trade` table uppercase:
 
 ```q
 dbmaint.fnCol[`:db;`trade;`alpha;upper]
+```
+
+Make the symbols of the `sym` column uppercase. The new symbols are added to the sym file of the column:
+
+```q
+q)\l db
+q)dbmaint.fnCol[`:.;`trade;`sym;{upper value x}]
 ```
 
 ### `castCol`
@@ -540,7 +651,7 @@ dbmaint.castCol[`db;`trade;`size;"f"]
 
 ### `setAttr`
 
-Sets an attribute on a column.
+Sets an attribute on a column. Unlike `fnCol`, it keeps the representation of the column: a column of plain symbols is not enumerated.
 
 ```q
 dbmaint.setAttr[`:db;tname;cname;attrb]
@@ -566,7 +677,7 @@ dbmaint.setAttr[`db;`trade;`sym;`p]
 
 ### `rmAttr`
 
-Removes an attribute from a column.
+Removes an attribute from a column. Like `setAttr`, it does not enumerate a column of plain symbols.
 
 ```q
 dbmaint.rmAttr["db";tname;cname]
