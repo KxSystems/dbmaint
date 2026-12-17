@@ -1337,6 +1337,171 @@ t.assertTrue[{10h ~ type .dbt.err {.dbt.m.fnCol[.dbt.db;`flat;`a;neg]}}; ([name:
 t.assertMatch[{get .Q.dd[.dbt.db;`flat]}; ([] a: 1 2); ([name: "the flat table is unchanged"])]
 
 
+// sym holds the symbols of the partitioned trade and the splayed daily. kt is the parent of a foreign key.
+// ex is compressed in 2026.01.01, n is a nested column.
+.dbt.initMove:{[]
+    .dbt.rmrf .dbt.db;
+    .dbt.withDomains[`sym`kt!(`junk`a`b`c`N`Q; ([k: `x`y] v: 1 2))] {
+        {.Q.dd[.dbt.db;x,`trade`] set ([] sym: `p#`sym$`a`a`b; ex: `sym$`N`Q`N; n: (`sym$`a`b; `sym$enlist`c; `sym$()); f: `kt$`x`y`x; px: 1 2 3f)} each `2026.01.01`2026.01.02;
+        .Q.dd[.dbt.db;`daily`] set ([] sym: `sym$`a`b; v: 1 2);
+        p: .Q.dd[.dbt.db;`2026.01.01`trade`ex];
+        (p;17;2;6) set get p};
+ };
+.dbt.mpaths:{.Q.dd[.dbt.db;] each `2026.01.01`2026.01.02,\:x};
+// @brief Resolve the enumerations of a column against the sym files on disk. Foreign keys are kept.
+.dbt.res:{[c] t: type c; $[abs[t] within 20 76; $[11h=type d: @[get;.Q.dd[.dbt.db;key c];0]; d "j"$c; c]; t in 0 77h; .z.s each c; c]};
+.dbt.vals:{{.dbt.res each get each .Q.dd[x;] each `sym`ex`n`f`px} each .dbt.mpaths`trade};
+.dbt.doms:{{(key get x,`sym; key get x,`ex; key first get x,`n; key get x,`f)} each .dbt.mpaths`trade};
+
+t.feature`moveDomain
+t.before[{.dbt.initMove[]; .dbt.before: .dbt.vals[]; .dbt.sym: get .Q.dd[.dbt.db;`sym]}]
+
+t.assertMatch[{.dbt.m.moveDomain[.dbt.db;`trade;`sym_trade]}; .dbt.mpaths`trade; ([name: "returns the table directories"])]
+t.assertMatch[{.dbt.doms[]}; 2#enlist `sym_trade`sym_trade`sym_trade`kt;
+  ([name: "every enumerated column of every partition, nested too; foreign keys are kept"])]
+t.assertMatch[{.dbt.vals[]}; .dbt.before; ([name: "every column reads the same symbols"])]
+t.assertMatch[{asc get .Q.dd[.dbt.db;`sym_trade]}; `N`Q`a`b`c; ([name: "the new sym file holds the symbols of the table"])]
+t.assertMatch[{(attr get .Q.dd[.dbt.db;`2026.01.01`trade`sym]; -3 sublist value -21!.Q.dd[.dbt.db;`2026.01.01`trade`ex])}; (`p; 2 17 6i);
+  ([name: "attributes and compression are kept"])]
+t.assertMatch[{(key get .Q.dd[.dbt.db;`daily`sym]; get .Q.dd[.dbt.db;`sym])}; (`sym; .dbt.sym); ([name: "other tables and the old sym file are unchanged"])]
+t.assertTrue[{.dbt.m.checkEnumDomains[.dbt.db;`trade]}; ([name: "checkEnumDomains passes"])]
+t.assertTrue[{.dbt.noAux .dbt.db}; ([name: "staging and trash areas are removed"])]
+t.assertMatch[{.dbt.m.moveDomain[.dbt.db;`trade;`sym_trade]}; `symbol$(); ([name: "nothing to move a second time"])]
+t.assertMatch[{.dbt.m.moveDomain[.dbt.db;`daily;`sym_trade]; (key get .Q.dd[.dbt.db;`daily`sym]; value get .Q.dd[.dbt.db;`daily`sym])};
+  (`sym_trade; `a`b); ([name: "a splayed table, to an existing sym file"])]
+
+t.feature`moveDomainCols
+t.before[{.dbt.initMove[]}]
+
+t.assertMatch[{.dbt.m.moveDomain[.dbt.db;`trade;`sym_trade;([columns: `sym])]; .dbt.doms[]}; 2#enlist `sym_trade`sym`sym`kt;
+  ([name: "only the given columns"])]
+t.assertMatch[{.dbt.m.moveDomain[.dbt.db;`trade;`sym_trade;([columns: `ex`n])]; .dbt.doms[]}; 2#enlist `sym_trade`sym_trade`sym_trade`kt;
+  ([name: "a column already on the sym file is left as it is"])]
+t.assertError[{.dbt.m.moveDomain[.dbt.db;`trade;`sym_trade;([columns: `px`nope])]};
+  "ENOTFOUND: Column(s) not enumerated against a sym file: px,nope"; ([name: "a column not enumerated against a sym file"])]
+
+// A small table, so that the hooks can write partitions on the old sym file with .Q.en.
+.dbt.initMove2:{[]
+    .dbt.rmrf .dbt.db;
+    {.Q.dd[.dbt.db;x,`trade`] set .Q.en[.dbt.db] ([] sym: `p#`a`a`b; px: 1 2 3f)} each `2026.01.01`2026.01.02;
+    .dbt.hk: ();
+ };
+.dbt.hooks:{`afterStage`beforePublish`afterPublish!({.dbt.hk,: enlist (`afterStage; x`tdirs)}; {.dbt.hk,: enlist (`beforePublish; x`tdirs)}; {.dbt.hk,: enlist (`afterPublish; x`status)})};
+.dbt.symDoms:{{key get .Q.dd[.dbt.db;x,`trade`sym]} each x};
+
+t.feature`moveDomainHooks
+t.before[{.dbt.initMove2[]}]
+
+t.assertMatch[{.dbt.m.moveDomain[.dbt.db;`trade;`symt;.dbt.hooks[]]; .dbt.hk};
+  ((`afterStage; .dbt.mpaths`trade); (`beforePublish; .dbt.mpaths`trade); (`afterPublish; `ok));
+  ([name: "hooks run in order, with the table directories and the status"])]
+
+t.feature`moveDomainHookInfo
+t.before[{.dbt.initMove2[]}]
+
+t.assertMatch[{.dbt.m.moveDomain[.dbt.db;`trade;`symt;([afterStage: {.dbt.hk,: enlist x}])]; first[.dbt.hk] `db`tname`domain`columns};
+  (.dbt.db; `trade; `symt; enlist `sym);
+  ([name: "a hook gets the database, the table, the sym file and the columns that move"])]
+
+t.feature`moveDomainCatchUp
+t.before[{.dbt.initMove2[]}]
+
+t.assertMatch[{
+    h: enlist[`afterStage]!enlist {.Q.dd[.dbt.db;`2026.01.03`trade`] set .Q.en[.dbt.db] ([] sym: `p#enlist `z; px: enlist 4f)};
+    r: .dbt.m.moveDomain[.dbt.db;`trade;`symt;h];
+    (count r; .dbt.symDoms `2026.01.01`2026.01.02`2026.01.03; last get .Q.dd[.dbt.db;`symt])};
+  (3; `symt`symt`symt; `z);
+  ([name: "a partition written after staging is staged and moved too"])]
+
+t.feature`moveDomainChanged
+t.before[{.dbt.initMove2[]}]
+
+t.assertMatch[{
+    h: `beforePublish`afterPublish!({.Q.dd[.dbt.db;`2026.01.02`trade`] upsert .Q.en[.dbt.db] ([] sym: enlist `a; px: enlist 4f)}; {.dbt.hk,: enlist x`status});
+    e: .dbt.err {[h;y] .dbt.m.moveDomain[.dbt.db;`trade;`symt;h]}[h];
+    (e like "ECHANGED: *"; .dbt.symDoms `2026.01.01`2026.01.02; .dbt.hk; .dbt.noAux .dbt.db)};
+  (1b; `sym`sym; enlist `failed; 1b);
+  ([name: "a partition written after the catch-up fails the call before any move"])]
+
+t.feature`moveDomainHookFailure
+t.before[{.dbt.initMove2[]}]
+
+t.assertMatch[{
+    e: .dbt.err {.dbt.m.moveDomain[.dbt.db;`trade;`symt;enlist[`afterStage]!enlist {'"writer did not pause"}]};
+    (e; .dbt.symDoms `2026.01.01`2026.01.02; .dbt.noAux .dbt.db)};
+  ("writer did not pause"; `sym`sym; 1b);
+  ([name: "a failing hook stops the call before any move"])]
+t.assertError[{.dbt.m.moveDomain[.dbt.db;`trade;`symt;enlist[`afterStage]!enlist 1]}; "EARGS: Hooks must be functions: afterStage";
+  ([name: "a hook that is not a function"])]
+
+// The failure is a read-only directory, made in beforePublish, so that the first partition is moved before the second
+// fails. A process that ignores permissions (root, for example in CI) can write to it anyway, so the assertions only
+// apply if the directory is really read-only.
+t.feature`moveDomainRollback
+t.before[{
+    .dbt.initMove[];
+    .dbt.before: .dbt.vals[];
+    d: .Q.dd[.dbt.db;`2026.01.02`trade];
+    .dbt.chmod["555"; d];
+    .dbt.enforced: not @[{x set 1; 1b}; probe: .Q.dd[d;`probe]; {0b}];
+    .dbt.rmrf probe;
+    .dbt.chmod["755"; d]}]
+t.after[{.dbt.chmod["755"; .Q.dd[.dbt.db;`2026.01.02`trade]]}]
+
+t.assertTrue[{$[.dbt.enforced;
+    10h ~ type .dbt.err {.dbt.m.moveDomain[.dbt.db;`trade;`sym_trade;enlist[`beforePublish]!enlist {.dbt.chmod["555"; .Q.dd[.dbt.db;`2026.01.02`trade]]}]};
+    1b]}; ([name: "a failed move signals an error"])]
+t.assertMatch[{$[.dbt.enforced; .dbt.doms[]; 2#enlist `sym`sym`sym`kt]}; 2#enlist `sym`sym`sym`kt;
+  ([name: "the partition moved before the failure is moved back"])]
+t.assertMatch[{.dbt.chmod["755"; .Q.dd[.dbt.db;`2026.01.02`trade]]; .dbt.vals[]}; .dbt.before; ([name: "every column reads as before"])]
+t.assertTrue[{.dbt.noAux .dbt.db}; ([name: "staging and trash areas are removed after the rollback"])]
+
+t.feature`moveDomainErrors
+t.before[{.dbt.initMove[]}]
+
+t.assertError[{.dbt.m.moveDomain[.dbt.db;`kt;`symt]}; "ETABLETYPE: moveDomain applies to splayed and partitioned tables, kt is flat. See fixFlatEnums";
+  ([name: "a flat table"])]
+t.assertError[{.dbt.m.moveDomain[.dbt.db;`trade;`$"1x"]}; "ENAME: Invalid name: 1x"; ([name: "invalid sym file name"])]
+t.assertError[{.dbt.m.moveDomain[.dbt.db;`trade;`daily]}; "EEXIST: A table is named daily, a sym file cannot have the same name";
+  ([name: "a sym file named like a table"])]
+t.assertError[{.Q.dd[.dbt.db;`dct] set `a`b!1 2; .dbt.m.moveDomain[.dbt.db;`trade;`dct]}; "ETYPE: Not a sym file: dct"; ([name: "a file that is not a sym file"])]
+t.assertError[{(.Q.dd[.dbt.db;`symz];17;2;6) set `a`b; .dbt.m.moveDomain[.dbt.db;`trade;`symz]};
+  "EDOMAIN: Sym file symz is compressed and cannot be extended"; ([name: "a compressed sym file"])]
+t.assertError[{.dbt.m.moveDomain[.dbt.db;`trade;`symt;enlist[`nope]!enlist 1]}; "EARGS: Unknown option(s): nope"; ([name: "unknown option"])]
+t.assertError[{.dbt.m.moveDomain[.dbt.db;`trade]}; "EARGS: three or four parameters must be passed to moveDomain"; ([name: "wrong number of parameters"])]
+t.assertMatch[{.dbt.doms[]}; 2#enlist `sym`sym`sym`kt; ([name: "nothing is changed by a failed check"])]
+
+t.feature`moveDomainSegmented
+t.before[{
+    .dbt.rmrf .dbt.db;
+    .dbt.segs: hsym `$(1_string .dbt.db),/:("_seg1";"_seg2");
+    .dbt.rmrf each .dbt.segs;
+    .dbt.os.mkdir .dbt.db;
+    .dbt.withDomains[(enlist[`sym]!enlist `a`b`c`d)] {
+        .Q.dd[.dbt.segs 0;`2026.01.01`t`] set ([] s: `sym$`a`b);
+        .Q.dd[.dbt.segs 1;`2026.01.02`t`] set ([] s: `sym$`b`d)};
+    .Q.dd[.dbt.db;`par.txt] 0: 1_' string .dbt.segs}]
+t.after[{.dbt.rmrf each .dbt.segs}]
+
+t.assertMatch[{
+    r: .dbt.m.moveDomain[.dbt.db;`t;`symt];
+    (count r; {key get x,`s} each r; .dbt.noAux each .dbt.segs)};
+  (2; `symt`symt; 11b);
+  ([name: "partitions of all segments, staged in each segment"])]
+
+t.feature`planMoveDomain
+t.before[{.dbt.initMove[]}]
+
+t.assertMatch[{select path, status, detail from .dbt.m.plan[`moveDomain; (.dbt.db;`trade;`sym_trade)]};
+  ([] path: .dbt.mpaths`trade; status: `ok`ok; detail: 2#enlist "moves sym,ex,n to sym_trade");
+  ([name: "the columns that would move, foreign keys are left out"])]
+t.assertMatch[{.dbt.m.plan[`moveDomain; (.dbt.db;`trade;`sym_trade;([columns: `sym]))]`detail};
+  2#enlist "moves sym to sym_trade"; ([name: "only the given columns"])]
+t.assertMatch[{r: .dbt.m.plan[`moveDomain; (.dbt.db;`trade;`daily)]; (r`status; r`detail)};
+  (enlist `conflict; enlist "EEXIST: A table is named daily, a sym file cannot have the same name"); ([name: "a conflict"])]
+t.assertMatch[{.dbt.doms[]}; 2#enlist `sym`sym`sym`kt; ([name: "plan does not change the database"])]
+
+
 t.feature`fnColResult
 t.before[{
     .dbt.rmrf .dbt.db;

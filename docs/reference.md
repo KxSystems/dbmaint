@@ -58,7 +58,8 @@ q)dbmaint.renameCol[`:db;`trade;`size;`price]
 | `EFLATENUM` | A flat table has a column enumerated against a sym file. Health checks only. |
 | `EMIXEDDOMAIN` | A column is enumerated against several sym files. Health checks only. |
 | `ETYPE` | A file named as a sym file is not a symbol list. |
-| `EDOMAIN` | `addTab` or `addCol` cannot choose the sym file to enumerate symbols against, or the given one differs from that of the table. See [Choosing the sym file](#choosing-the-sym-file). |
+| `EDOMAIN` | `addTab` or `addCol` cannot choose the sym file to enumerate symbols against, or the given one differs from that of the table. See [Choosing the sym file](#choosing-the-sym-file). `moveDomain` fails with it for a compressed sym file. |
+| `ECHANGED` | `moveDomain` found a partition written or changed after it was staged. Nothing was moved. |
 | `ELOGGER` | The logger passed to `setLogger` is not valid. |
 | `ECMD` | An external command (copy or move) failed. The description includes its error output. |
 | OS error code, for example `ENOENT` or `EACCES` | A file system call of the [OS module](https://code.kx.com/kdb-x/modules/os/os.html#file-system-functions) failed. The code is the one the OS module reports, so it can differ between platforms. |
@@ -156,6 +157,7 @@ The staging and trash directories are `dbmaint.staging$` and `dbmaint.trash$` in
 | `delCol` | Remove the column from `.d` in every partition, the most recent partition first. Then delete the column files. |
 | `renameCol` | Hard-link the column file(s) under the new name in every partition. Then rename the column in `.d` in every partition. Then delete the old names. |
 | `fnCol`, `castCol`, `setAttr`, `rmAttr` | In each partition, write the new column to the staging directory, then move its file over the old one. A nested column has two or three files, which are moved one after another, the `#` files first: the old files are hard-linked into the trash directory first, and the files already changed are put back if a step fails. |
+| `moveDomain` | Re-enumerate every partition into the staging directory, then move the staged files into place one after another, the old files hard-linked into the trash directory first. If a move fails, every file already moved is moved back. |
 
 Changes to flat tables replace a single file with `set`, which is atomic. `fnCol`, `castCol`, `setAttr` and `rmAttr` write the new file to the staging directory and move it over the old one.
 
@@ -193,7 +195,7 @@ dbmaint.plan[op;args]
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `op` | `symbol` | `addTab`, `delTab`, `renameTab`, `copyTab`, `reorderCols`, `addCol`, `delCol`, `renameCol`, `copyCol`, `fnCol`, `castCol`, `setAttr`, `rmAttr`, `addMissingCols` or `fixFlatEnums`. |
+| `op` | `symbol` | `addTab`, `delTab`, `renameTab`, `copyTab`, `reorderCols`, `addCol`, `delCol`, `renameCol`, `copyCol`, `fnCol`, `castCol`, `setAttr`, `rmAttr`, `addMissingCols`, `fixFlatEnums` or `moveDomain`. |
 | `args` | `list` | The parameters of that function, for example `(`:db;`trade;`side;0b)` for `addCol`. |
 
 The result is a table:
@@ -204,7 +206,7 @@ The result is a table:
 | `path` | The table file or table directory the function would change. |
 | `action` | What the function does there, in order. |
 | `status` | `` `ok ``, `` `warning `` or `` `conflict ``. The function fails if any row is a conflict. A warning is a problem of the table that the function does not check, for example a column file that `.d` does not list, so the function would run. |
-| `detail` | For a conflict, the error the function would signal, with its [error code](#return-values-and-errors). `addMissingCols` lists the columns it would add. `addTab` and `addCol` name the sym file they would enumerate symbols against. `fixFlatEnums` lists the enumerated columns of each flat table it would rewrite. |
+| `detail` | For a conflict, the error the function would signal, with its [error code](#return-values-and-errors). `addMissingCols` lists the columns it would add. `addTab` and `addCol` name the sym file they would enumerate symbols against. `fixFlatEnums` lists the enumerated columns of each flat table it would rewrite, and `moveDomain` the columns it would move in each table directory, from the type of the column files. |
 
 If no partition is found, the result has a single conflict row with `ENOTFOUND`.
 
@@ -903,4 +905,93 @@ q)dbmaint.checkFlatEnums`:.
 q)\l .
 q)type each flip key lastpx
 sym| 11
+```
+
+### `moveDomain`
+
+Moves the enumerated columns of a splayed or partitioned table to another sym file, in every partition, for example to give the table a [sym file of its own](https://code.kx.com/kdb-x/how_to/interact_with_databases/symfiles.html#table-level-sym-files). Moving a table to a new sym file also compacts it: the new sym file holds only the symbols the table uses.
+
+```q
+dbmaint.moveDomain[db;tname;domain]
+dbmaint.moveDomain[db;tname;domain;opt]
+```
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `db` | `string`, `symbol` or `fileSymbol` | Path to the database root. |
+| `tname` | `symbol` | Table name. |
+| `domain` | `symbol` | Sym file to move the columns to. A sym file that does not exist is created, one that exists is extended: its symbols keep their indexes, so the other columns that use it are not affected. |
+| `opt` | `dict` | Optional: extra parameters. Possible keys<br> - columns (symbol or symbol[]): the columns to move (default: every column enumerated against a sym file).<br> - afterStage (function): called once every partition is staged.<br> - beforePublish (function): called just before the moves.<br> - afterPublish (function): called after the moves, or after a failure once `beforePublish` was called. |
+
+Each column must use one sym file in all partitions, so the partitions have to move together. A query that spans partitions on different sym files treats the same symbol as different values, without an error. See [switching the domain of a column](https://code.kx.com/kdb-x/how_to/interact_with_databases/atomicity.html#switching-the-domain-of-a-column) for why, and for what readers and writers need. `moveDomain` keeps the time in which partitions differ short:
+
+1. **Stage.** It reads every enumerated column of every partition, extends the sym file with all their symbols, and writes the re-enumerated columns to the staging directory. The table is unchanged, so this can take as long as it needs. Attributes and compression are kept, foreign keys and columns already on the sym file are left as they are, and nested columns are read to any depth.
+2. **`afterStage`.** Pause the writer here, so that no partition changes from now on.
+3. **Catch up.** It stages the partitions that were written, or changed, since step 1.
+4. **`beforePublish`.** Hold queries on the table, and have every process that reads the database read the sym file, for example with `\l .`. Until then, a reader shows the moved columns as bare indices.
+5. **Publish.** It checks that no partition changed since it was staged, and fails with `ECHANGED` otherwise. Then it moves the staged files into place, one after another, the old files hard-linked into the trash directory first. If a move fails, it puts back every file it already moved, in every partition, so the table stays on its old sym files.
+6. **`afterPublish`.** Release the queries, switch the writer to the sym file, with [`.Q.ens`](https://code.kx.com/kdb-x/ref/dotq.html#ens-enumerate-against-domain) or [`.Q.dpfts`](https://code.kx.com/kdb-x/ref/dotq.html#dpfts-save-table-with-symtable) instead of `.Q.en` and `.Q.dpft`, and resume it.
+
+Each hook gets a dictionary with keys `db`, `tname`, `domain`, `columns` (the columns that move) and `tdirs` (the table directories that change). `afterPublish` also gets `status`, `` `ok `` or `` `failed ``, and `error`. A hook that signals an error stops the call, and `afterPublish` still runs once `beforePublish` has been called, so that held queries are always released.
+
+`moveDomain` neither deletes nor changes the old sym file. Other tables may still use it: `symStats` shows when nothing does any more.
+
+#### Returns
+
+(`fileSymbol[]`) Paths of the table directories whose columns were moved, in partition order. Empty if there was nothing to move.
+
+It fails with:
+
+- `ETABLETYPE` for a flat table. Use `fixFlatEnums` instead.
+- `ENAME` if `domain` is not a valid name, and `EEXIST` if a table has that name, because a sym file of that name would make the table a flat table.
+- `ETYPE` if a file of that name exists and is not a sym file, and `EDOMAIN` if it is a compressed sym file, which cannot be extended.
+- `ENOTFOUND` if a column in `columns` is not enumerated against a sym file, or a column is enumerated against a sym file that does not exist.
+- `ECHANGED` if a partition was written after the catch-up, before any file is moved.
+
+The partitions written by a process that has not been paused also lead to `ECHANGED`, so pause the writer in `afterStage`.
+
+!!! warning "A killed process can leave the table on two sym files"
+
+    The moves of step 5 take a moment, and a process that is killed during them leaves some partitions moved and the rest not. The old files are in `dbmaint.trash$`: move them back over the column files, or run `moveDomain` again to finish the move. Then delete the staging and trash directories.
+
+#### Examples
+
+Preview the move:
+
+```q
+q)dbmaint.plan[`moveDomain;(`:db;`trade;`sym_trade)]
+step path                 action                                                                                           status detail
+-------------------------------------------------------------------------------------------------------------------------------------------------------------
+1    :db/2026.04.01/trade "re-enumerate into the staging directory, then move into place with the other table directories" ok     "moves sym,ex to sym_trade"
+2    :db/2026.04.02/trade "re-enumerate into the staging directory, then move into place with the other table directories" ok     "moves sym,ex to sym_trade"
+```
+
+Move `trade` to a sym file of its own, then check the result:
+
+```q
+q)dbmaint.moveDomain[`:db;`trade;`sym_trade]
+`:db/2026.04.01/trade`:db/2026.04.02/trade
+q)dbmaint.checkEnumDomains[`:db;`trade]
+1b
+q)dbmaint.symStats`:db
+symfile   total used ratio
+--------------------------
+sym       5     2    0.4
+sym_trade 4     4    1
+```
+
+On a database that is being queried and written to, pass the hooks. `pauseWriter`, `holdQueries` and the other functions here stand for your own:
+
+```q
+hooks:`afterStage`beforePublish`afterPublish!(
+    {[x] pauseWriter[]};
+    {[x] holdQueries[]; reloadReaders[]};
+    {[x] if[`ok ~ x`status; switchWriter x`domain]; releaseQueries[]; resumeWriter[]})
+dbmaint.moveDomain[`:db;`trade;`sym_trade;hooks]
+```
+
+Move only the `sym` column:
+
+```q
+dbmaint.moveDomain[`:db;`trade;`sym_trade;([columns: `sym])]
 ```

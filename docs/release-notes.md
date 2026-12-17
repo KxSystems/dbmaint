@@ -2,6 +2,16 @@
 
 _This document provides the version history of the KDB-X DBmaint Module, detailing released versions, fixes, and improvements._
 
+## 4.1.0
+
+**Release Date**: 2026-12-17
+
+### Fixes and Improvements
+
+- New function `moveDomain`: moves the enumerated columns of a splayed or partitioned table to another sym file, in every partition, for example to give the table a sym file of its own. The columns are re-enumerated into a staging directory while the table stays as it is, then moved into place in one burst, and moved back if a move fails. Hooks let you pause the writer, hold queries and make readers read the sym file. See [`moveDomain`](reference.md#movedomain).
+- New error code `ECHANGED`: `moveDomain` found a partition written after it was staged.
+- `plan` supports `moveDomain`.
+
 ## 4.0.0
 
 **Release Date**: 2026-12-14

@@ -574,6 +574,231 @@ fixFlatEnums:logged[`fixFlatEnums;0b] {[db:getFSym]
     paths
  };
 
+// @brief Move the enumerated columns of a table to another sym file, in every partition.
+// The columns are re-enumerated into the staging area while the table stays as it is, then the staged files are
+// moved into place in one burst. If a move fails, every file already moved is put back, so the table stays on its
+// old sym files. Hooks let the caller pause the writer, hold queries and make readers read the sym file.
+// @param db string|symbol|file symbol Path to database root.
+// @param tname symbol Table name, splayed or partitioned.
+// @param domain symbol Sym file to move the columns to. A new sym file is created, an existing one is extended.
+// @param opt dict Optional parameters as a dictionary with keys:
+//      - columns symbol|symbols Columns to move. Default: every column enumerated against a sym file.
+//      - afterStage function Called once every partition is staged, for example to pause the writer.
+//      - beforePublish function Called just before the moves, once the partitions written since staging are staged
+//        too, for example to hold queries and make readers read the sym file.
+//      - afterPublish function Called after the moves, or after a failure once beforePublish was called, for
+//        example to release queries and switch the writer to the sym file.
+//      Each hook gets a dictionary with keys db, tname, domain, columns and tdirs. afterPublish also gets status
+//      (`ok or `failed) and error.
+// @return fileSymbols Table directories whose columns were moved, in partition order.
+moveDomain:logged[`moveDomain;1b] {[p]
+    if[not count[p] in 3 4; fail[`EARGS] "three or four parameters must be passed to moveDomain"];
+    (db:getFSym; tname:`s; domain:`s): 3#p;
+    opt: moveDomainOpts p;
+    tdirs: moveDomainCheck[db;tname;domain];
+    part: not `splayed ~ getTableType[db;tname];
+    id: newRunId[];
+    ctx: ([db; part; id; domain; columns: (),opt`columns]);
+    logInfo "Phase 1/3: staging ", string[count tdirs], " table director(ies)";
+    st: stageDomain[ctx; tdirs];
+    if[0=count st;
+        logInfo "No column of ", string[tname], " to move to ", string domain;
+        :`$()];
+    info: ([db; tname; domain; columns: distinct raze value[st]`columns; tdirs: key st]);
+    / every failure from here on removes the staging area; the sym file keeps the symbols added to it, which is harmless
+    cleanup: {[ctx;tdirs] {[ctx;tdirs;a] removeAux[auxPath[a;ctx`id;ctx`part] each tdirs; ctx`part]}[ctx;tdirs] each `staging`trash}[ctx];
+    @[opt`afterStage; info; {[c;t;e] c t; 'e}[cleanup; key st]];
+    logInfo "Phase 2/3: staging the table directories written or changed since";
+    / a table directory staged again drops its earlier staging, which may name other columns
+    ch: moveDomainChanged[db;tname;domain;st];
+    st: (key[st] except ch)#st;
+    st,: stageDomain[ctx; ch];
+    info[`tdirs]: key st; info[`columns]: distinct raze value[st]`columns;
+    / afterPublish runs once beforePublish was called, whether the moves succeed or not
+    after: {[opt;info;status;e] @[opt`afterPublish; info, ([status; error: e]); {logError "afterPublish failed: ", x}]}[opt;info];
+    r: @[{[opt;info] opt[`beforePublish] info; ""}[opt]; info; {x}];
+    if[0=count r; r: @[{[db;tname;domain;st] if[count c: moveDomainChanged[db;tname;domain;st];
+        fail[`ECHANGED] "Changed after staging: ", (", " sv 1_' string c), ". Pause the writer in afterStage"]; ""}[db;tname;domain]; st; {x}]];
+    if[0=count r;
+        logInfo "Phase 3/3: moving ", string[count st], " table director(ies) into place";
+        r: publishDomain[ctx; st]];
+    if[count r;
+        after[`failed; r];
+        / after a failed rollback, the trash holds the only copy of the old files
+        $[r like "*rollback failed*"; removeAux[auxPath[`staging;id;part] each key st; part]; cleanup key st];
+        'r];
+    cleanup key st;
+    after[`ok; ""];
+    byPartition key st
+ };
+
+// @brief Options of moveDomain, with the defaults filled in. Signals EARGS for an unknown option or a hook that is
+// not a function.
+moveDomainOpts:{[p]
+    opt: ([columns: `$(); afterStage: {[x]}; beforePublish: {[x]}; afterPublish: {[x]}]);
+    if[4=count p;
+        if[not 99h ~ type p 3; fail[`EARGS] "The options of moveDomain must be a dictionary"];
+        if[count u: key[p 3] except key opt; fail[`EARGS] "Unknown option(s): ", "," sv string u];
+        opt,: p 3];
+    if[not all 100h <= type each opt h: `afterStage`beforePublish`afterPublish;
+        fail[`EARGS] "Hooks must be functions: ", "," sv string h where not 100h <= type each opt h];
+    opt
+ };
+
+// @brief Check the parameters of moveDomain. The checks that plan reports as conflicts.
+// @return fileSymbols Table directories of the table.
+moveDomainCheck:{[db:`s;tname:`s;domain:`s]
+    t: getTableType[db;tname];
+    if[t ~ `flat; fail[`ETABLETYPE] "moveDomain applies to splayed and partitioned tables, ", string[tname], " is flat. See fixFlatEnums"];
+    if[not isValidName domain; fail[`ENAME] "Invalid name: ", string domain];
+    / a sym file named like a partitioned table would make it a flat table
+    if[domain in dbTables db; fail[`EEXIST] "A table is named ", string[domain], ", a sym file cannot have the same name"];
+    if[not ()~key f: .Q.dd[db;domain];
+        if[not domain in symFiles db; fail[`ETYPE] "Not a sym file: ", string domain];
+        if[count -21!f; fail[`EDOMAIN] "Sym file ", string[domain], " is compressed and cannot be extended"]];
+    byPartition $[t ~ `splayed; enlist .Q.dd[db;tname]; existingTablePaths[db;tname]]
+ };
+
+// @brief Table directories that were written or changed since they were staged, or are new.
+// @param st dict Staged table directories mapped to their staged columns and file signatures, from stageDomain.
+moveDomainChanged:{[db;tname;domain;st]
+    tdirs: moveDomainCheck[db;tname;domain];
+    / a staged table directory changed if a file of a staged column changed
+    changed: k where {[tdir;s] not s[`sig] ~ colSigs[tdir;s`columns]}'[k: key st; value st];
+    tdirs inter distinct changed, tdirs except key st
+ };
+
+// @brief Size and modification time of the files of columns.
+// @return list One (size; time) list per file of each column.
+colSigs:{[tdir;cnames]
+    f: raze {[tdir;c] .Q.dd[tdir;] each colFiles[tdir;c]}[tdir] each cnames;
+    {(first osCheck["Cannot get size of ",1_string x] os.fsize x; first osCheck["Cannot get time of ",1_string x] os.fmtime x)} each f
+ };
+
+// @brief Re-enumerate the columns of table directories into the staging area. The sym file is extended on the main
+// thread first, with the symbols of every column, so that the threads only look them up.
+// @param ctx dict db, part, id, domain and columns (the columns to move, empty for all).
+// @param tdirs fileSymbols Table directories.
+// @return dict Table directories with columns to move, mapped to dictionaries with keys columns (the staged columns)
+//      and sig (the signature of their files before they were read).
+stageDomain:{[ctx;tdirs]
+    if[0=count tdirs; :(`$())!()];
+    db: ctx`db;
+    sf: symFiles db;
+    / tables in the root are the domains of foreign keys
+    fk: key[db] except sf;
+    found: {[ctx;sf;fk;tdir] moveColsOf[ctx;sf;fk;tdir]}[ctx;sf;fk] peach tdirs;
+    if[count ctx`columns;
+        if[count m: ctx[`columns] except raze key each found; fail[`ENOTFOUND] "Column(s) not enumerated against a sym file: ", "," sv string m]];
+    / a column already on the target sym file stays
+    found: {[d;x] (where 0<count each x)#x: x except\: d}[ctx`domain] each found;
+    tdirs@:k: where 0<count each found;
+    found@:k;
+    if[0=count tdirs; :(`$())!()];
+    / sigs first: a write after this point is found by moveDomainChanged
+    sigs: colSigs'[tdirs; key each found];
+    old: distinct raze raze value each found;
+    if[count m: old except sf; fail[`ENOTFOUND] "Sym file(s) not found: ", "," sv string m];
+    syms: old!get each .Q.dd[db;] each old;
+    work: flip (tdirs; key each found);
+    new: distinct raze {[syms;x] distinct raze {[syms;tdir;c] symsOf deEnum[syms] get tdir,c}[syms;x 0] each x 1}[syms] peach work;
+    new@:where not null new;
+    .Q.dd[db;ctx`domain]?new;
+    s: get .Q.dd[db;ctx`domain];
+    / the sym file holds every symbol now, so peach threads only look them up
+    {[ctx;syms;s;x] stage1Domain[ctx;syms;s;x 0] each x 1}[ctx;syms;s] peach work;
+    tdirs!{[c;s] ([columns: c; sig: s])}'[key each found; sigs]
+ };
+
+// @brief Enumerated columns of a table directory, simple or nested, and the sym files they are enumerated against.
+// Foreign keys are left out.
+// @return dict Column names mapped to the sym files they are enumerated against.
+moveColsOf:{[ctx;sf;fk;tdir]
+    c: getColNames tdir;
+    if[count ctx`columns; c: c inter ctx`columns];
+    d: c!{[tdir;c] allDomains get tdir,c}[tdir] each c;
+    d: d except\: fk;
+    (where 0<count each d)#d
+ };
+
+// @brief Distinct symbols of a column, simple or nested to any depth.
+symsOf:{[x]
+    t: type x;
+    if[11h=abs t; :distinct (),x];
+    if[t in 0 77h; :distinct raze .z.s each x];
+    `$()
+ };
+
+// @brief Enumerate the symbols of a column, simple or nested to any depth, against a domain by its loaded content.
+// Every symbol must be in s. The null symbol gets the null index.
+// @param d symbol Domain name.
+// @param s symbols Content of the domain.
+// @param x any Column data, or an item of a nested column.
+enumSyms:{[d;s;x]
+    t: type x;
+    if[-11h=t; :d!$[null x; 0N; s?x]];
+    if[11h=t; i: s?x; i[where null x]: 0N; :d!i];
+    if[t in 0 77h; :.z.s[d;s] each x];
+    x
+ };
+
+// @brief Re-enumerate one column of a table directory into the staging area. Its attribute and compression are kept.
+stage1Domain:{[ctx;syms;s;tdir;cname]
+    c: get tdir,cname;
+    v: (attr c)#enumSyms[ctx`domain;s] deEnum[syms] c;
+    stage: auxPath[`staging;ctx`id;ctx`part;tdir];
+    if[not pathExists stage; mkdir stage];
+    (.Q.dd[stage;cname], getCompParam .Q.dd[tdir;cname]) set v;
+    logDebug "Staged ", string[cname], " of ", 1_string tdir;
+ };
+
+// @brief Move the staged columns into place in one burst. The old files are hard-linked into the trash area first,
+// and if a step fails, every step already done is undone.
+// @return string Empty on success, the error otherwise.
+publishDomain:{[ctx;st]
+    pairs: raze {[t;c] t,/:c}'[key st; value[st]`columns];
+    / steps: (op; tdir; stage; trash; file)
+    steps: raze {[ctx;pr]
+        (tdir;c): pr;
+        stage: auxPath[`staging;ctx`id;ctx`part;tdir];
+        trash: auxPath[`trash;ctx`id;ctx`part;tdir];
+        old: colFiles[tdir;c];
+        new: colFiles[stage;c];
+        (enlist[(`link;tdir;stage;trash;c)], (`move;tdir;stage;trash),/:reverse new), (`delete;tdir;stage;trash),/:old except new
+     }[ctx] each pairs;
+    / the old files of a column, to know if a moved file replaced one
+    olds: pairs!{colFiles . x} each pairs;
+    i: 0; e: "";
+    while[(i<count steps) and 0=count e;
+        e: @[{[olds;step] doStep[olds;step]; ""}[olds]; steps i; {x}];
+        if[0=count e; i+: 1]];
+    if[0=count e; :""];
+    logError "Moving back the files already moved, after: ", e;
+    r: @[{[olds;done] undoStep[olds] each reverse done; ""}[olds]; i#steps; {x}];
+    / e has its own error code
+    $[count r; e, "; rollback failed: ", r, ". The old files are in dbmaint.trash$"; e]
+ };
+
+// @brief One step of publishDomain. link hard-links the old files of a column into the trash area (f is then the
+// column name), move moves a staged file into place, delete deletes an old file that the new data does not have.
+doStep:{[olds;step]
+    (op;tdir;stage;trash;f): step;
+    if[op ~ `link;
+        if[not pathExists trash; mkdir trash];
+        {[tdir;trash;f] link[.Q.dd[tdir;f]; .Q.dd[trash;f]]}[tdir;trash] each olds (tdir;f);
+        :(::)];
+    if[op ~ `move; :replace[.Q.dd[stage;f]; .Q.dd[tdir;f]]];
+    hdel .Q.dd[tdir;f];
+ };
+
+// @brief Undo one step of publishDomain: put back the old file, or delete a file that the old column did not have.
+undoStep:{[olds;step]
+    (op;tdir;stage;trash;f): step;
+    if[op ~ `link; :(::)];
+    old: olds (tdir; `$first "#" vs string f);
+    $[f in old; replace[.Q.dd[trash;f]; .Q.dd[tdir;f]]; hdel .Q.dd[tdir;f]];
+ };
+
 
 // @brief List all column names of the given table.
 // @param db string|symbol|file symbol Path to database root.
@@ -820,6 +1045,8 @@ plan:{[op:`s;args]
     if[op ~ `addMissingCols;
         tdirs: tdirs except getFSym args 2;
         if[0=count tdirs; :planTable enlist (1;getFSym args 2;"nothing to do: the reference is the only partition";`ok;"")]];
+    / moveDomain leaves out the partitions without the table, which checkTabExistence reports
+    if[op ~ `moveDomain; tdirs@:where {not ()~key x} each tdirs];
     if[not top; tdirs: $[op in `delTab`delCol; reverse; ::] byPartition tdirs];
     dom: planDomain[op;args;t;tdirs];
     if[10h ~ type dom; :planFail dom];
@@ -832,8 +1059,8 @@ plan:{[op:`s;args]
     planTable flip (1+til count tdirs; tdirs; count[tdirs]#enlist act; `$first each r; last each r)
  };
 
-planOps: `addTab`delTab`renameTab`copyTab`reorderCols`addCol`delCol`renameCol`copyCol`fnCol`castCol`setAttr`rmAttr`addMissingCols`fixFlatEnums;
-planArity: planOps!(4 5;2 2;3 3;3 3;3 3;4 5;3 3;4 4;4 4;4 5;4 5;4 5;3 4;3 3;1 1);
+planOps: `addTab`delTab`renameTab`copyTab`reorderCols`addCol`delCol`renameCol`copyCol`fnCol`castCol`setAttr`rmAttr`addMissingCols`fixFlatEnums`moveDomain;
+planArity: planOps!(4 5;2 2;3 3;3 3;3 3;4 5;3 3;4 4;4 4;4 5;4 5;4 5;3 4;3 3;1 1;3 4);
 planAction: planOps!(
     "write the new table, then move it into place";
     "move to the trash, then delete";
@@ -846,7 +1073,8 @@ planAction: planOps!(
     "copy the column file(s), then replace .d";
     "rewrite the column file"; "rewrite the column file"; "rewrite the column file"; "rewrite the column file";
     "write the missing column files, then replace .d";
-    "rewrite the file with the enumerations replaced by symbols");
+    "rewrite the file with the enumerations replaced by symbols";
+    "re-enumerate into the staging directory, then move into place with the other table directories");
 
 planTable:{[rows] flip `step`path`action`status`detail!flip rows};
 planFail:{[msg] planTable enlist (1;`;"check parameters";`conflict;msg)};
@@ -880,6 +1108,8 @@ planGlobal:{[op;args;t;nd]
         if[args[1] ~ args 2; :"ESAME: Target table name must be different from source table name"]];
     if[op in `renameCol`copyCol;
         if[args[2] ~ args 3; :"ESAME: New column name must be different from old column name"]];
+    if[op ~ `moveDomain;
+        :.[{[p;db;tname;domain] moveDomainOpts p; moveDomainCheck[db;tname;domain]; ""}; (args; getFSym args 0; args 1; args 2); {x}]];
     ""
  };
 
@@ -939,7 +1169,18 @@ planChkCols:{[op;args;flat;tdir]
 
 planNote:{[op;args;flat;tdir]
     if[op ~ `addMissingCols; m: getColNames[getFSym args 2] except getColNames tdir; :$[count m; "adds ", "," sv string m; "nothing to add"]];
+    if[op ~ `moveDomain; m: planMoveCols[args;tdir]; :$[count m; "moves ", ("," sv string m), " to ", string args 2; "nothing to move"]];
     ""
+ };
+
+// @brief Columns of a table directory that moveDomain would move, from the type of each column file, or of the
+// first item of a nested column. moveDomain itself reads every item.
+planMoveCols:{[args;tdir]
+    db: getFSym args 0;
+    c: getColNames tdir;
+    if[(4=count args) and 99h ~ type args 3; if[`columns in key args 3; c: c inter (),args[3]`columns]];
+    sf: symFiles db;
+    c where {[sf;d;tdir;c] 0<count firstDomain[get tdir,c] inter sf except d}[sf;args 2;tdir] each c
  };
 
 export:([
@@ -947,7 +1188,7 @@ export:([
     addTab; delTab; renameTab; copyTab; reorderCols;
     addCol; delCol; renameCol; copyCol;
     fnCol; castCol; setAttr; rmAttr;
-    addMissingCols; fixFlatEnums; listCols; symStats;
+    addMissingCols; fixFlatEnums; moveDomain; listCols; symStats;
     plan; setLogger; getLogger
  ]);
 
