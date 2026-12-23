@@ -2,6 +2,16 @@
 
 _This document provides the version history of the KDB-X DBmaint Module, detailing released versions, fixes, and improvements._
 
+## 4.2.0
+
+**Release Date**: 2026-12-23
+
+### Fixes and Improvements
+
+- `fnCol` accepts a function of several columns: pass ``(fn;`col1;`col2;...)`` in place of the function, and the result of `fn` applied to those columns replaces the column. For example, `` dbmaint.fnCol[`db;`quote;`mid;({0.5*x+y};`bid;`ask)] ``. A function on its own is still applied to the column. Any other general list fails with `EARGS`, and an input column must be listed in the `.d` file of each table directory. See [`fnCol`](reference.md#fncol).
+- `fnCol`, `castCol`, `setAttr` and `rmAttr` fail with `ENOTFOUND` if the column has a file in a table directory but is not listed in its `.d` file. Before, they rewrote the file of a column that is not part of the table.
+- `plan` reports the input columns of `fnCol` that are missing from a table directory, and the columns that `.d` does not list.
+
 ## 4.1.0
 
 **Release Date**: 2026-12-17

@@ -461,23 +461,26 @@ copyCol:logged[`copyCol;0b] {[db:getFSym;tname:`s;srcCol:`s;dstCol:getName]
 // @param db string|symbol|file symbol Path to database root.
 // @param tname symbol Table name.
 // @param cname symbol Column name.
-// @param fn function Unary function to apply to the column.
+// @param fn function|list Unary function to apply to the column, or (fn;`col1;`col2;...): a function applied to the
+//      given columns, whose result replaces cname.
 // @param dates date|date[] Optional: date or list of dates to restrict to.
 // @return fileSymbols Paths of the table whose column was rewritten, in partition order. Partitions where fn did not change the column are left out.
 // @param enum boolean 1b to enumerate symbols in the results, 0b to write them as they are (setAttr, rmAttr).
 fnColImpl:{[enum;p]
     if[not count[p] in 4 5; fail[`EARGS] "four or five parameters must be passed to fnCol"];
-    (db:getFSym;tname:`s;cname:`s;fn):4#p;
+    (db:getFSym;tname:`s;cname:`s):3#p;
+    f: fnColInputs[cname;p 3];
     t: getTableType[db;tname];
     if[(5=count p) and not t ~ `partOrMissing;
         fail[`ETABLETYPE] "A date selector only applies to partitioned tables, ",string[tname]," is ",string t];
     if[t ~ `flat;
-        if[not cname in cols get db, tname;
-            fail[`ENOTFOUND] "Column ", (string cname)," does not exist in ", string tname];
+        c: cols get db, tname;
+        {[tname;c;k] if[not k in c; fail[`ENOTFOUND] "Column ", (string k)," does not exist in ", string tname]}[tname;c]
+            each distinct cname,f 1;
         t0: get db, tname;
         kc: keys t0;
         tab: 0!t0;
-        newVal: fn tab cname;
+        newVal: f[0] . tab f 1;
         checkFnResult[newVal; count tab; cname; 1_string .Q.dd[db;tname]];
         tab: @[tab; cname; :; newVal];
         id: newRunId[];
@@ -485,23 +488,39 @@ fnColImpl:{[enum;p]
         removeAux[enlist auxPath[`staging;id;0b;.Q.dd[db;tname]]; 0b];
         logInfo "Updated column ", string[cname], " in ", 1_string .Q.dd[db;tname];
         :enlist .Q.dd[db;tname]];
-    tdirs: byPartition checkColPathExist[cname] $[t ~ `splayed; enlist .Q.dd[db;tname];
+    tdirs: $[t ~ `splayed; enlist .Q.dd[db;tname];
         checkTablePathsExist buildTablePaths . (db;tname), $[5=count p;enlist p 4;()]];
+    tdirs: byPartition {[tdirs;k] checkColPathExist[k] tdirs}/[tdirs; distinct cname,f 1];
+    / a file that .d does not list is not a column of the table
+    {[ks;tdir] if[count m: ks except getColNames tdir;
+        fail[`ENOTFOUND] "Column ", string[first m], " does not exist in ", 1_string tdir]}[distinct cname,f 1] each tdirs;
     part: t ~ `partOrMissing;
     id: newRunId[];
     en: $[enum; fnColEnum[db;cname;tdirs]; ()!()];
     / without secondary threads every table directory is processed on the main thread, which can extend a sym file
     main: (0=system "s") or 1=count tdirs;
-    r: $[main; fn1Col[db;part;id;en;1b;;cname;fn] each tdirs; fn1Col[db;part;id;en;0b;;cname;fn] peach tdirs];
+    r: $[main; fn1Col[db;part;id;en;1b;;cname;f] each tdirs; fn1Col[db;part;id;en;0b;;cname;f] peach tdirs];
     / peach threads cannot extend a sym file, so partitions whose result has new symbols are redone on the main thread
     retry: where r ~\: `retry;
-    redone: fn1Col[db;part;id;en;1b;;cname;fn] each tdirs retry;
+    redone: fn1Col[db;part;id;en;1b;;cname;f] each tdirs retry;
     / only the partitions that were rewritten have a staging directory
     done: tdirs asc (where r ~\: 1b), retry where redone;
     if[count done; {[id;part;done;area] removeAux[auxPath[area;id;part] each done; part]}[id;part;done] each `staging`trash];
     done
     };
 fnCol:logged[`fnCol;1b] fnColImpl[1b];
+
+// @brief The function of fnCol and the columns it is applied to.
+// @param cname symbol Column name.
+// @param f function|list A function applied to cname, or (fn;`col1;`col2;...). Any other general list is rejected,
+//      because indexing it could return a list of the count of the column.
+// @return list (fn; input column names).
+fnColInputs:{[cname;f]
+    if[not 0h=type f; :(f;enlist cname)];
+    if[not (1<count f) and (100h<=type first f) and all -11h=type each 1_f;
+        fail[`EARGS] "fnCol expects a function or a list of a function followed by column names"];
+    (first f;1_f)
+ };
 
 // @brief Cast a column to a given type.
 // @param db string|symbol|file symbol Path to database root.
@@ -1100,6 +1119,9 @@ planGlobal:{[op;args;t;nd]
     if[op ~ `addTab;
         if[not isValidName args 1; :"ENAME: Invalid name: ", string args 1];
         if[not args[3] in `flat`splayed`partitioned; :"ETABLETYPE: Table type must be flat, splayed or partitioned, not ", string args 3]];
+    if[op ~ `fnCol;
+        e: .[{fnColInputs[x;y]; ""}; (args 2; args 3); {x}];
+        if[count e; :e]];
     if[op in `renameTab`copyTab`addCol; n: args 2];
     if[op in `renameCol`copyCol; n: args 3];
     if[op in `renameTab`copyTab`renameCol`copyCol`addCol;
@@ -1157,7 +1179,10 @@ planChkCols:{[op;args;flat;tdir]
     has: {[flat;tdir;c;k] $[flat; k in c; k in key tdir]}[flat;tdir;c];
     if[op in `fnCol`castCol`setAttr`rmAttr`delCol`renameCol`copyCol;
         k: args 2;
-        if[not has k; :"ENOTFOUND: Column ", string[k], " does not exist in ", 1_string tdir];
+        ks: distinct k, $[op ~ `fnCol; fnColInputs[k;args 3] 1; ()];
+        / fnCol, castCol, setAttr and rmAttr also need the columns listed in .d, like the operations themselves
+        if[count m: ks where not (has each ks) and flat or (not op in `fnCol`castCol`setAttr`rmAttr) or ks in c;
+            :"ENOTFOUND: Column ", string[first m], " does not exist in ", 1_string tdir];
         if[(op ~ `delCol) and 1=count c; :"ELASTCOL: Cannot delete the only column ", string[k], " of ", 1_string tdir];
         if[op in `renameCol`copyCol;
             if[has args 3; :"EEXIST: Column ", string[args 3], " exists in ", 1_string tdir]]];
@@ -1656,13 +1681,14 @@ checkFnResult:{[newVal;n;cname;loc]
 // @param main boolean 1b on the main thread, which can extend the sym file.
 // @param tdir fileSymbol Table directory.
 // @param cname symbol Column name.
-// @param fn function Unary function to apply to the column.
+// @param f list From fnColInputs: the function and the columns it is applied to.
 // @return boolean|symbol 1b if the column was rewritten, 0b if fn did not change it,
 //      `retry if the result has symbols that only the main thread can add to the sym file.
-fn1Col:{[db:`s;part;id;en;main;tdir:`s;cname:`s;fn]
+fn1Col:{[db:`s;part;id;en;main;tdir:`s;cname:`s;f]
     logInfo "Processing ", 1_string tdir;
     oldAttr:attr oldVal:get tdir,cname;
-    newAttr:attr newVal:fn oldVal;
+    args: {[tdir;cname;oldVal;k] $[k ~ cname; oldVal; get tdir,k]}[tdir;cname;oldVal] each f 1;
+    newAttr:attr newVal:f[0] . args;
     checkFnResult[newVal; count oldVal; cname; 1_string tdir];
     if[(0<count en) and isSymCol newVal;
         d: fnColDomain[en;oldVal;1_string tdir];

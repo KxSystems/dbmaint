@@ -576,7 +576,7 @@ dbmaint.renameCol[`db;`trade;`size;`sizeRenamed]
 
 ### `fnCol`
 
-Applies a function to a column across all partitions of a table. The function must return a list with the same count as the column (not an atom, dictionary or table), otherwise the call fails with `ELENGTH` before that partition is written. Partitions are processed in parallel, so partitions processed before the failure keep their new values.
+Applies a function to a column across all partitions of a table, and writes the result to that column. The function can also take other columns of the table as its arguments. The function must return a list with the same count as the column (not an atom, dictionary or table), otherwise the call fails with `ELENGTH` before that partition is written. Partitions are processed in parallel, so partitions processed before the failure keep their new values.
 
 ```q
 dbmaint.fnCol[`db;tname;cname;fn]
@@ -589,7 +589,7 @@ dbmaint.fnCol[`db;tname;cname;fn]
 | `db`      | `string`, `symbol` or `fileSymbol` | Path to the database root.             |
 | `tname`   | `symbol`                   | Table name.                                    |
 | `cname`   | `symbol`                   | Column name.                                   |
-| `fn`      | `function`                 | Unary function to apply to the column.         |
+| `fn`      | `function` or `list`       | Unary function to apply to the column, or a list ``(f;`c1;`c2;...)`` of a function and the columns to pass to it as its arguments. The result of `f` replaces `cname`, which can be one of the columns. `fn` is the same as `(fn;cname)`. Fails with `EARGS` if a general list is not a function followed by at least one column name, and with `ENOTFOUND` if `cname` or an input column is missing from the table or from one of its partitions, or is not listed in its `.d` file. |
 | `dates`   | `date\|date[]`             | Optional: date(s) to restrict to. Only for partitioned tables: a flat or splayed table fails with `ETABLETYPE`, because it has no partitions to select. Fails with `ENOTFOUND` if none of the dates is a partition of the table. |
 
 In a splayed or partitioned table, a result of symbols (a symbol list, or a list of symbol lists) is enumerated before it is written, so the column never holds plain symbols. The sym file is chosen in each partition: the one the column is enumerated against there, so a partition keeps its sym file, or, if the column is not enumerated, the one [`addCol`](#addcol) would choose (see [Choosing the sym file](#choosing-the-sym-file)). The call fails with `EDOMAIN` if there is none, or if the items of a nested column are enumerated against several sym files. A result that is already enumerated is written as it is.
@@ -610,6 +610,18 @@ Negate the trade prices for yesterday
 
 ```q
 dbmaint.fnCol[`db;`trade;`price;neg;.z.D-1]
+```
+
+Set the `mid` column of the `quote` table to the average of `bid` and `ask`:
+
+```q
+dbmaint.fnCol[`db;`quote;`mid;({0.5*x+y};`bid;`ask)]
+```
+
+Divide yesterday's trade prices by the split ratio in the `ratio` column, with a primitive as the function:
+
+```q
+dbmaint.fnCol[`db;`trade;`price;(%;`price;`ratio);.z.D-1]
 ```
 
 Make the characters in the `alpha` column of the `trade` table uppercase:

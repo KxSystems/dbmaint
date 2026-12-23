@@ -1518,6 +1518,67 @@ t.assertMatch[{.dbt.m.fnCol[.dbt.db;`keyed;`a;neg]; get .Q.dd[.dbt.db;`keyed]}; 
 t.assertMatch[{.dbt.m.fnCol[.dbt.db;`keyed;`k;reverse]; get .Q.dd[.dbt.db;`keyed]}; ([k: `y`x] a: -1 -2; b: 3 4); ([name: "fnCol on the key column of a keyed flat table"])]
 
 
+// fnCol applies a function to several columns if it is given as (fn;`col1;`col2;...).
+// Each assertion that changes the database builds it again.
+.dbt.inputsDb:{[]
+    .dbt.rmrf .dbt.db;
+    .Q.dd[.dbt.db;`s`] set ([] a: 1 2; b: 3 4; c: 5 6);
+    .Q.dd[.dbt.db;`flat] set ([] a: 1 2; b: 3 4; c: 5 6);
+    .Q.dd[.dbt.db;`keyed] set ([k: `x`y] a: 1 2; b: 3 4);
+    .Q.dd[.dbt.db;`2026.01.01`p`] set .Q.en[.dbt.db; ([] a: 1 2; b: 3 4; s: `p`q)];
+    .Q.dd[.dbt.db;`2026.01.02`p`] set .Q.en[.dbt.db; ([] a: 11 12; b: 3 4; s: `p`q)];
+    .Q.dd[.dbt.db;`2026.01.03`p`] set .Q.en[.dbt.db; ([] a: 1 2; s: `p`q)];
+ };
+.dbt.part: {[d;c] get .Q.dd[.dbt.db;(d;`p;c)]};
+
+t.feature`fnColInputs
+t.before[{.dbt.inputsDb[]}]
+
+t.assertMatch[{.dbt.inputsDb[]; .dbt.m.fnCol[.dbt.db;`s;`a;(+;`b;`c)]; get each .Q.dd[.dbt.db;] each (`s`a;`s`b)}; (8 10;3 4); ([name: "binary function (splayed)"])]
+t.assertMatch[{.dbt.inputsDb[]; .dbt.m.fnCol[.dbt.db;`s;`a;({x+y*z};`a;`b;`c)]; get .Q.dd[.dbt.db;`s`a]}; 16 26; ([name: "ternary function with the target as an input"])]
+t.assertMatch[{.dbt.inputsDb[]; .dbt.m.fnCol[.dbt.db;`s;`a;(neg;`b)]; get .Q.dd[.dbt.db;`s`a]}; -3 -4; ([name: "unary function of another column"])]
+t.assertMatch[{.dbt.inputsDb[]; .dbt.m.fnCol[.dbt.db;`s;`a;(neg;`a)]; get .Q.dd[.dbt.db;`s`a]}; -1 -2; ([name: "(fn;cname) is the same as fn"])]
+t.assertMatch[{.dbt.inputsDb[]; .dbt.m.fnCol[.dbt.db;`flat;`a;(+;`b;`c)]; get .Q.dd[.dbt.db;`flat]}; ([] a: 8 10; b: 3 4; c: 5 6); ([name: "binary function (flat)"])]
+t.assertMatch[{.dbt.inputsDb[]; .dbt.m.fnCol[.dbt.db;`keyed;`a;(*;`a;`b)]; get .Q.dd[.dbt.db;`keyed]}; ([k: `x`y] a: 3 8; b: 3 4); ([name: "binary function (keyed flat)"])]
+t.assertMatch[{.dbt.inputsDb[]; r: .dbt.m.fnCol[.dbt.db;`p;`a;(+;`a;`b);2026.01.01 2026.01.02]; (r; .dbt.part[;`a] each `2026.01.01`2026.01.02`2026.01.03)};
+    (.Q.dd[.dbt.db;] each (`2026.01.01`p;`2026.01.02`p); (4 6;14 16;1 2)); ([name: "binary function with a date selector (partitioned)"])]
+t.assertMatch[{.dbt.inputsDb[]; .dbt.m.fnCol[.dbt.db;`p;`s;({`$string[x],'string y};`s;`a)];
+    (get .Q.dd[.dbt.db;`sym]; key each .dbt.part[;`s] each `2026.01.01`2026.01.03; value .dbt.part[`2026.01.02;`s])};
+    (`p`q`p1`q2`p11`q12; `sym`sym; `p11`q12); ([name: "a symbol result is enumerated against the sym file of the column"])]
+t.assertTrue[{.dbt.inputsDb[]; .dbt.errStarts[{.dbt.m.fnCol[.dbt.db;`p;`a;(+;`a;`b)]}; "ENOTFOUND: kdb+ object b not found at: "]}; ([name: "an input missing from a partition fails"])]
+t.assertMatch[{.dbt.part[;`a] each `2026.01.01`2026.01.02}; (1 2;11 12); ([name: "a missing input leaves the column unchanged"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.fnCol[.dbt.db;`flat;`a;(+;`a;`x)]}; "ENOTFOUND: Column x does not exist in flat"]}; ([name: "an input missing from a flat table fails"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.fnCol[.dbt.db;`s;`a;(+;`a`b)]}; "EARGS: "]}; ([name: "column names must be symbol atoms"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.fnCol[.dbt.db;`s;`a;(1;`b)]}; "EARGS: "]}; ([name: "the first item must be a function"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.fnCol[.dbt.db;`s;`a;(+;`a;`b;`c)]}; "rank"]}; ([name: "a function of a different rank fails"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.fnCol[.dbt.db;`flat;`a;enlist neg]}; "EARGS: "]}; ([name: "a function without columns fails"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.fnCol[.dbt.db;`flat;`a;()]}; "EARGS: "]}; ([name: "an empty list fails"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.fnCol[.dbt.db;`s;`a;(neg;`b;1)]}; "EARGS: "]}; ([name: "a column name that is not a symbol fails"])]
+t.assertMatch[{get each .Q.dd[.dbt.db;] each (`s`a;`flat)}; (1 2;([] a: 1 2; b: 3 4; c: 5 6)); ([name: "failed calls leave the tables unchanged"])]
+t.assertMatch[{.dbt.m.fnCol[.dbt.db;`flat;`a;`x`y`z]; (get .Q.dd[.dbt.db;`flat])`a}; `y`z; ([name: "a typed list still indexes the column"])]
+t.assertTrue[{.dbt.inputsDb[]; .Q.dd[.dbt.db;`s`stale] set 7 8; .Q.dd[.dbt.db;`2026.01.03`p`b] set 7 8;
+    .dbt.errStarts[{.dbt.m.fnCol[.dbt.db;`s;`a;(neg;`stale)]}; "ENOTFOUND: Column stale does not exist in "]}; ([name: "a file that .d does not list is not an input (splayed)"])]
+t.assertMatch[{.dbt.err {.dbt.m.fnCol[.dbt.db;`p;`a;(+;`a;`b)]}}; "ENOTFOUND: Column b does not exist in ", 1_string .Q.dd[.dbt.db;`2026.01.03`p];
+    ([name: "a file that .d does not list is not an input (partitioned)"])]
+t.assertMatch[{last .dbt.m.plan[`fnCol; (.dbt.db;`p;`a;(+;`a;`b))]`detail}; "ENOTFOUND: Column b does not exist in ", 1_string .Q.dd[.dbt.db;`2026.01.03`p];
+    ([name: "plan reports an input that .d does not list"])]
+t.assertMatch[{.dbt.part[;`a] each `2026.01.01`2026.01.02`2026.01.03}; (1 2;11 12;1 2); ([name: "an input that .d does not list leaves the column unchanged"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.fnCol[.dbt.db;`s;`stale;neg]}; "ENOTFOUND: Column stale does not exist in "]}; ([name: "a target that .d does not list fails"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.castCol[.dbt.db;`s;`stale;`float]}; "ENOTFOUND: Column stale does not exist in "]}; ([name: "castCol on a column that .d does not list fails"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.setAttr[.dbt.db;`p;`b;`s]}; "ENOTFOUND: Column b does not exist in "]}; ([name: "setAttr on a column that .d does not list fails"])]
+t.assertTrue[{.dbt.errStarts[{.dbt.m.rmAttr[.dbt.db;`s;`stale]}; "ENOTFOUND: Column stale does not exist in "]}; ([name: "rmAttr on a column that .d does not list fails"])]
+t.assertMatch[{(get .Q.dd[.dbt.db;`s`stale]; .dbt.part[`2026.01.03;`b])}; (7 8;7 8); ([name: "a target that .d does not list is unchanged"])]
+t.assertMatch[{.dbt.m.plan[`castCol; (.dbt.db;`s;`stale;`float)]`detail}; enlist "ENOTFOUND: Column stale does not exist in ", 1_string .Q.dd[.dbt.db;`s];
+    ([name: "plan reports a target that .d does not list"])]
+t.assertMatch[{.dbt.inputsDb[]; {first .dbt.m.plan[`fnCol; (.dbt.db;`flat;`a;x)]`detail} each (enlist neg;())};
+    2#enlist "EARGS: fnCol expects a function or a list of a function followed by column names"; ([name: "plan reports a function without columns"])]
+t.assertMatch[{.dbt.m.plan[`fnCol; (.dbt.db;`p;`a;(+;`a;`b))]`status}; `ok`ok`conflict; ([name: "plan reports a missing input"])]
+t.assertMatch[{last .dbt.m.plan[`fnCol; (.dbt.db;`p;`a;(+;`a;`b))]`detail}; "ENOTFOUND: Column b does not exist in ", 1_string .Q.dd[.dbt.db;`2026.01.03`p];
+    ([name: "plan names the missing input"])]
+t.assertMatch[{first .dbt.m.plan[`fnCol; (.dbt.db;`s;`a;(+;`a`b))]`detail}; "EARGS: fnCol expects a function or a list of a function followed by column names";
+    ([name: "plan reports a malformed function"])]
+
+
 // addTab checks the table type and the name against every layout.
 t.feature`addTabCollisions
 t.before[{
